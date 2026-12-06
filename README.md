@@ -1,5 +1,13 @@
 # 角色卡仓库 · Card Harbor
 
+## 1.3.0 更新（接入 Chub.ai）
+
+- **第三个来源：Chub.ai**，直接打公开网关 `gateway.chub.ai`：列表 `/search`（page / first / sort / search），详情 `/api/characters/{fullPath}?full=true`。
+- **不做任何内容过滤**：请求固定带 `nsfw=true`，NSFW、猎奇、任何标签的卡都照常列出与导入，只由你自己决定导哪张。
+- **榜单**：热门（trending）、综合（default）、随机（random），每页 50/100/200 与上下翻页、跳页全部复用现有逻辑。
+- **字段映射**：`first_message → first_mes`、`example_dialogs → mes_example`、`embedded_lorebook → character_book`（键名、位置、深度、概率、常驻/选择性都转过去）、`extensions.depth_prompt` 原样保留，作者取 `fullPath` 的用户名段，标签取 `topics`，记录里额外保存 `fullPath`、Star 数、聊天数、封面与整卡 PNG 地址。
+- 注意：Chub 的搜索只认英文关键词（中文关键词返回 0 条），这是对方接口的限制。
+
 ## 1.2.0 更新（角色卡管理界面强化）
 
 - **记录页 = 角色卡管理界面**：搜索、分页（每页 50/100/200）、8 种排序、收藏、一键进入该卡聊天。
@@ -9,8 +17,8 @@
 - **浏览分页**：浏览页新增每页 50/100/200；切页即整页替换，状态栏显示「第 N 页 · 本页 X 条 · 共 Y 条」。
 - **批量导入**：底部新增「全选本页」「取消全选」，配合原有的导入确认弹层。
 
-把 `py-work/miss`（蜜丝AI 抓卡）和 `py-work/soulai`（SoulAI 下载器）两个 Python 项目的能力搬进酒馆：
-在酒馆界面里浏览两个站点的角色卡，一键导入成带头像、带角色书、带开场白的完整卡，
+把 `py-work/miss`（蜜丝AI 抓卡）和 `py-work/soulai`（SoulAI 下载器）两个 Python 项目的能力搬进酒馆，
+并接入 Chub.ai 的公开网关：在酒馆界面里浏览蜜丝AI / SoulAI / Chub.ai 的角色卡，一键导入成带头像、带角色书、带开场白的完整卡，
 并按**内容指纹**判重、检测更新、原地更新已有卡。
 
 适用 TauriTavern / SillyTavern，电脑与手机共用同一套界面。

@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.2.0';
+var VERSION = '1.3.0';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -26,6 +26,7 @@ var DEFAULTS = {
   missaiHost: 'missai.space',
   soulaiHost: 'gre.iggyj.com',
   soulaiToken: '',
+  chubHost: 'gateway.chub.ai',
   transport: 'auto',
   relayPrefix: '',
   keepPanel: false,
@@ -747,7 +748,89 @@ var soulai = {
   }
 };
 
-var SITES = { missai: missai, soulai: soulai };
+// ------------------------------- 站点：Chub.ai -----------------------------
+// Chub 的公开网关：/search 列表、/api/characters/{fullPath}?full=true 详情。
+// 内容一律不过滤（nsfw=true，任何标签都收），由用户自己决定导入哪些。
+var chub = {
+  id: 'chub',
+  label: 'Chub.ai',
+  hosts: ['gateway.chub.ai', 'chub.ai'],
+  kinds: [
+    { id: 'trending', label: '热门' },
+    { id: 'default', label: '综合' },
+    { id: 'random', label: '随机' }
+  ],
+  base: function () {
+    return 'https://' + String(cfg.chubHost || 'gateway.chub.ai').replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  },
+  headers: function () {
+    return {
+      'Accept': 'application/json, text/plain, */*',
+      'Accept-Language': 'en-US,en;q=0.9'
+    };
+  },
+  listUrl: function (kind, page, keyword, size) {
+    var ps = Number(size) || cfg.browsePageSize || 50;
+    var q = 'page=' + page + '&first=' + ps + '&sort=' + (kind || 'trending') + '&nsfw=true';
+    var kw = String(keyword || '').trim();
+    if (kw) q += '&search=' + encodeURIComponent(kw);
+    return this.base() + '/search?' + q;
+  },
+  list: async function (kind, page, keyword, size) {
+    var ps = Number(size) || cfg.browsePageSize || 50;
+    var url = this.listUrl(kind, page, keyword, size);
+    var r = await getJson(url, this.headers());
+    if (!r.ok) return { ok: false, error: r.error };
+    var d = (r.data && r.data.data) || {};
+    var nodes = Array.isArray(d.nodes) ? d.nodes : [];
+    var total = Number(d.count) || null;
+    return {
+      ok: true,
+      total: total,
+      hasMore: total ? (page * ps < total) : nodes.length >= ps,
+      items: nodes.map(this.normalizeItem, this).filter(Boolean),
+      transport: r.transport
+    };
+  },
+  normalizeItem: function (raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var fp = raw.fullPath || raw.id;
+    if (!fp) return null;
+    var author = String(fp).split('/')[0] || '';
+    var tags = Array.isArray(raw.topics) ? raw.topics : [];
+    return {
+      site: 'chub',
+      id: String(fp),
+      name: raw.name || '未命名',
+      author: author,
+      summary: String(raw.tagline || raw.description || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200),
+      tags: uniqTags(tags.map(function (t) { return String(t || ''); }), 8),
+      cover: raw.avatar_url || '',
+      rev: raw.lastActivityAt || '',
+      updated: raw.createdAt || '',
+      raw: raw
+    };
+  },
+  detailUrl: function (id) {
+    var seg = String(id).split('/').map(function (s) { return encodeURIComponent(s); }).join('/');
+    return this.base() + '/api/characters/' + seg + '?full=true';
+  },
+  detail: async function (item) {
+    var r = await getJson(this.detailUrl(item.id), this.headers());
+    if (!r.ok) throw new Error('取详情失败：' + r.error);
+    var node = r.data && r.data.node;
+    if (!node) throw new Error('详情里没有角色数据');
+    var def = node.definition;
+    if (typeof def === 'string') {
+      try { def = JSON.parse(def); } catch (e) { def = null; }
+    }
+    if (!def || typeof def !== 'object') throw new Error('这张卡没有公开定义（可能已被隐藏）');
+    node.definition = def;
+    return node;
+  }
+};
+
+var SITES = { missai: missai, soulai: soulai, chub: chub };
 
 function site() {
   return SITES[cfg.source] || missai;
@@ -1304,6 +1387,117 @@ function mapSoulai(d, level) {
   };
 }
 
+// ------------------------------- 映射：Chub.ai -------------------------------
+// Chub 的 definition 是拉平的对象（first_message / example_dialogs / embedded_lorebook…），
+// 字段名和酒馆 V2 不一样，这里逐项对回去；内容原样保留，不做任何裁剪或过滤。
+function chubBookEntries(entries) {
+  return (entries || []).map(function (e) {
+    if (!e || typeof e !== 'object') return null;
+    var ex = (e.extensions && typeof e.extensions === 'object') ? e.extensions : {};
+    return {
+      keys: e.keys,
+      secondaryKeys: e.secondary_keys,
+      comment: e.comment || e.name || '',
+      content: e.content || '',
+      constant: !!e.constant,
+      selective: !!e.selective,
+      insertionOrder: typeof e.insertion_order === 'number' ? e.insertion_order
+        : (typeof e.priority === 'number' ? e.priority : 100),
+      enabled: e.enabled !== false,
+      position: e.position,
+      caseSensitive: !!e.case_sensitive,
+      selectiveLogic: typeof e.selectiveLogic === 'number' ? e.selectiveLogic : ex.selectiveLogic,
+      depth: typeof ex.depth === 'number' ? ex.depth : undefined,
+      probability: e.probability,
+      entryID: e.id
+    };
+  }).filter(Boolean);
+}
+
+function mapChub(node) {
+  var def = node.definition || {};
+  var fullPath = String(node.fullPath || '');
+  var creator = fullPath.split('/')[0] || '';
+  var name = String(def.name || node.name || '').trim() || '未命名';
+
+  var desc = String(def.description || '').trim();
+  if (desc.indexOf('<') >= 0) desc = htmlToText(desc);
+  var first = String(def.first_message || '').trim();
+  var altRaw = Array.isArray(def.alternate_greetings) ? def.alternate_greetings : [];
+  var alts = altRaw.map(function (g) { return String(g || '').trim(); }).filter(Boolean);
+  var mes = String(def.example_dialogs || '').trim();
+
+  var topics = Array.isArray(node.topics) ? node.topics : [];
+  var tags = uniqTags(topics.map(function (t) { return String(t || ''); }), 20);
+
+  var lb = def.embedded_lorebook;
+  var book = null;
+  if (cfg.withBook && lb && Array.isArray(lb.entries) && lb.entries.length) {
+    book = buildBook(chubBookEntries(lb.entries), name, 'Chub.ai');
+  }
+
+  var ext = {
+    chub: {
+      fullPath: fullPath,
+      url: 'https://chub.ai/characters/' + fullPath,
+      id: node.id,
+      avatarURL: node.avatar_url || '',
+      cardPngUrl: node.max_res_url || '',
+      tagline: node.tagline || '',
+      starCount: node.starCount,
+      nChats: node.nChats,
+      nTokens: node.nTokens,
+      createdAt: node.createdAt || '',
+      lastActivityAt: node.lastActivityAt || '',
+      topics: topics,
+      nsfwImage: !!node.nsfw_image,
+      sourceExtensions: def.extensions || null,
+      convertedBy: 'card-harbor ' + VERSION
+    }
+  };
+  // Chub 的 depth_prompt 扩展和酒馆是同名的，直接搬过去
+  if (def.extensions && def.extensions.depth_prompt) {
+    ext.depth_prompt = def.extensions.depth_prompt;
+  }
+
+  var card = {
+    spec: 'chara_card_v2',
+    spec_version: '2.0',
+    data: {
+      name: name,
+      description: desc,
+      personality: String(def.personality || def.tavern_personality || '').trim(),
+      scenario: String(def.scenario || '').trim(),
+      first_mes: first || desc,
+      mes_example: mes,
+      creator_notes: String(node.tagline || '').trim(),
+      system_prompt: String(def.system_prompt || '').trim(),
+      post_history_instructions: String(def.post_history_instructions || '').trim(),
+      alternate_greetings: alts,
+      character_book: book,
+      tags: tags,
+      creator: creator,
+      character_version: '1',
+      extensions: ext
+    }
+  };
+
+  return {
+    card: card,
+    meta: {
+      name: name,
+      author: creator,
+      tags: tags,
+      rev: String(node.lastActivityAt || ''),
+      level: 'public',
+      panelFenced: false,
+      hasBook: !!book,
+      avatarUrl: node.avatar_url || '',
+      note: ''
+    }
+  };
+}
+
 // 面板要不要包围栏（带 <script> 的才包，动态注入到 description 之外不影响）
 function applyPanelFence(card, meta) {
   if (!card || !card.data) return card;
@@ -1771,6 +1965,7 @@ async function buildCardForItem(item) {
   var detail = await s.detail(item);
   var mapped;
   if (item.site === 'missai') mapped = mapMissai(detail);
+  else if (item.site === 'chub') mapped = mapChub(detail);
   else mapped = mapSoulai(detail.data, detail.level);
   if (!mapped.card.data.name || mapped.card.data.name === '未命名') {
     mapped.card.data.name = item.name || '未命名';
@@ -1793,6 +1988,9 @@ function siteUrlOf(item) {
   }
   if (item.site === 'soulai') {
     return 'https://' + String(cfg.soulaiHost) + '/roledetail/' + item.id;
+  }
+  if (item.site === 'chub') {
+    return 'https://chub.ai/characters/' + item.id;
   }
   return '';
 }
@@ -2262,7 +2460,7 @@ var BROWSE_HTML = [
   '  <div class="ch-body">',
   '    <section class="ch-pane" id="ch-pane-browse">',
   '      <div class="ch-row">',
-  '        <select id="ch-source"><option value="missai">蜜丝AI</option><option value="soulai">SoulAI</option></select>',
+  '        <select id="ch-source"><option value="missai">蜜丝AI</option><option value="soulai">SoulAI</option><option value="chub">Chub.ai</option></select>',
   '        <select id="ch-kind"></select>',
   '        <select id="ch-browse-pagesize">',
   '          <option value="50">每页 50</option>',
@@ -2321,6 +2519,7 @@ var BROWSE_HTML = [
   '      <div class="ch-field"><label>蜜丝AI 域名</label><input id="ch-c-missaiHost" /></div>',
   '      <div class="ch-field"><label>SoulAI 域名</label><input id="ch-c-soulaiHost" /></div>',
   '      <div class="ch-field"><label>SoulAI token（可空，填了能拿完整卡）</label><input id="ch-c-soulaiToken" type="password" /></div>',
+  '      <div class="ch-field"><label>Chub.ai 网关域名</label><input id="ch-c-chubHost" /></div>',
   '      <div class="ch-field"><label>请求通道</label><select id="ch-c-transport">',
   '        <option value="auto">自动（Tauri → 直连 → 中继）</option>',
   '        <option value="tauri">只用 Tauri 原生 HTTP</option>',
@@ -3127,6 +3326,7 @@ function sourceLabel(rec) {
   if (rec.site === 'local') return '本地卡';
   if (rec.site === 'missai') return '蜜丝AI';
   if (rec.site === 'soulai') return 'SoulAI';
+  if (rec.site === 'chub') return 'Chub.ai';
   return rec.site || '未知';
 }
 
@@ -3704,6 +3904,7 @@ function fillSettings() {
   set('ch-c-missaiHost', cfg.missaiHost);
   set('ch-c-soulaiHost', cfg.soulaiHost);
   set('ch-c-soulaiToken', cfg.soulaiToken);
+  set('ch-c-chubHost', cfg.chubHost);
   set('ch-c-transport', cfg.transport);
   set('ch-c-relayPrefix', cfg.relayPrefix);
   setChk('ch-c-keepPanel', cfg.keepPanel);
@@ -3727,6 +3928,7 @@ function doSaveSettings() {
   cfg.missaiHost = String(val('ch-c-missaiHost') || 'missai.space').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   cfg.soulaiHost = String(val('ch-c-soulaiHost') || 'gre.iggyj.com').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   cfg.soulaiToken = String(val('ch-c-soulaiToken') || '').trim();
+  cfg.chubHost = String(val('ch-c-chubHost') || 'gateway.chub.ai').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   cfg.transport = val('ch-c-transport') || 'auto';
   cfg.relayPrefix = String(val('ch-c-relayPrefix') || '').trim();
   cfg.keepPanel = chk('ch-c-keepPanel');
@@ -3757,7 +3959,7 @@ function mountSettingsEntry() {
     var b = el('button', 'ch-btn ch-btn-primary', '打开角色卡仓库');
     b.id = 'ch-open-inline';
     b.addEventListener('click', function () { toggleDrawer(true); });
-    var note = el('div', 'ch-inline-note', '从蜜丝AI / SoulAI 抓卡导入角色库，按内容指纹判重、可检测更新');
+    var note = el('div', 'ch-inline-note', '从蜜丝AI / SoulAI / Chub.ai 抓卡导入角色库，按内容指纹判重、可检测更新');
     box.appendChild(b);
     box.appendChild(note);
     host.appendChild(box);

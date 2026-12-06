@@ -2161,7 +2161,18 @@ async function createWithFallback(card, avatarBlob) {
   }
   if (avatar && !viaPng) {
     var v = await verifyCreated(avatar, card);
-    if (!v.ok) {
+    if (!v.ok && v.problems.indexOf('notfound') >= 0) {
+      // 建卡成功了但宿主回的文件名对不上（或干脆没这文件）：先按卡名在角色列表里找回，
+      // 找得到就不删卡，只把 avatar 换成正确的那张
+      var byName = await resolveAvatarByName(card.data.name);
+      if (byName) {
+        warn('建卡接口回的 avatar 无效（' + avatar + '），按卡名找回 ' + byName);
+        avatar = byName;
+      } else {
+        avatar = null;
+        viaPng = true;
+      }
+    } else if (!v.ok) {
       warn('建卡结果校验失败（' + v.problems.join(',') + '），删掉改用 PNG 内嵌导入');
       try { await deleteCharacter(avatar, true); } catch (e2) { warn('清理半成品失败', e2); }
       avatar = null;

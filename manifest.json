@@ -6,11 +6,12 @@
   "js": "index.js",
   "css": "style.css",
   "author": "ported from py-work/miss + py-work/soulai",
-  "version": "1.4.4",
+  "version": "1.4.5",
   "homePage": "",
   "auto_update": false,
   "minimum_client_version": "1.12.0"
 }
+
 
 
 

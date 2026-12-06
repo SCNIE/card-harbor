@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.4.4';
+var VERSION = '1.4.5';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -164,36 +164,133 @@ function saveSettings() {
 }
 
 // ------------------------------- 记录库 -----------------------------------
-// 记录 = 角色卡仓库自己维护的台账，用来判重与检测更新。存 localStorage。
+// 台账用来判重与检测更新。1.4.5 起主存 IndexedDB：
+// 手机 WebView 的 localStorage 只有约 5MB，一扫描大库就写满，报“记录库写入失败”，
+// 连删除（同样要落盘）都会失败。内存里始终留一份整库对象，写盘 400ms 防抖合并；
+// localStorage 只用于旧数据迁移与 IndexedDB 不可用时的兜底。
 var DB = null;
+var DB_BACKEND = 'ls';
+var DB_IDB = null;
+var DB_DIRTY = false;
+var DB_TIMER = null;
+var DB_FAILED_ONCE = false;
+var DB_KEY_IDB = 'card-harbor.db';
 
 function emptyDB() {
   return { v: 1, items: {} };
 }
 
-function loadDB() {
-  if (DB) return DB;
+function readLSDB() {
   try {
     var raw = window.localStorage.getItem(DB_KEY);
     var o = raw ? JSON.parse(raw) : null;
-    if (!o || typeof o !== 'object' || !o.items) o = emptyDB();
-    DB = o;
-  } catch (e) {
-    warn('记录库读取失败，使用空库', e);
-    DB = emptyDB();
-  }
+    if (!o || typeof o !== 'object' || !o.items) return null;
+    return o;
+  } catch (e) { return null; }
+}
+
+function openIDB() {
+  return new Promise(function (resolve, reject) {
+    try {
+      if (!window.indexedDB) { reject(new Error('no-indexeddb')); return; }
+      var rq = window.indexedDB.open('card-harbor', 1);
+      rq.onupgradeneeded = function () {
+        var d = rq.result;
+        if (!d.objectStoreNames.contains('kv')) d.createObjectStore('kv');
+      };
+      rq.onsuccess = function () { resolve(rq.result); };
+      rq.onerror = function () { reject(rq.error || new Error('idb-open-failed')); };
+      rq.onblocked = function () { reject(new Error('idb-blocked')); };
+    } catch (e) { reject(e); }
+  });
+}
+
+function idbReq(mode, fn) {
+  return new Promise(function (resolve, reject) {
+    try {
+      var tx = DB_IDB.transaction('kv', mode);
+      var store = tx.objectStore('kv');
+      var rq = fn(store);
+      rq.onsuccess = function () { resolve(rq.result); };
+      rq.onerror = function () { reject(rq.error || new Error('idb-req-failed')); };
+    } catch (e) { reject(e); }
+  });
+}
+
+function loadDB() {
+  if (DB) return DB;
+  DB = readLSDB() || emptyDB();
   return DB;
+}
+
+async function initDB() {
+  try {
+    DB_IDB = await openIDB();
+    var stored = await idbReq('readonly', function (s) { return s.get(DB_KEY_IDB); });
+    if (typeof stored === 'string') { try { stored = JSON.parse(stored); } catch (e) { stored = null; } }
+    if (stored && stored.items && Object.keys(stored.items).length) {
+      // IDB 里条数更多说明它才是最新的（localStorage 那份可能是写失败前的旧副本）
+      var curCount = DB && DB.items ? Object.keys(DB.items).length : 0;
+      if (Object.keys(stored.items).length > curCount) {
+        DB = stored;
+        try { if (typeof renderRecs === 'function') renderRecs(); } catch (e) { /* UI 还没就绪 */ }
+      }
+    } else if (DB && DB.items && Object.keys(DB.items).length) {
+      scheduleDBWrite();
+    }
+    DB_BACKEND = 'idb';
+    log('记录库已切到 IndexedDB（' + recCount() + ' 条）');
+  } catch (e) {
+    DB_BACKEND = 'ls';
+    warn('IndexedDB 不可用，记录库继续用 localStorage', e);
+  }
 }
 
 function saveDB() {
   if (!DB) return;
+  if (DB_BACKEND === 'idb' && DB_IDB) { scheduleDBWrite(); return; }
   try {
     window.localStorage.setItem(DB_KEY, JSON.stringify(DB));
   } catch (e) {
     warn('记录库写入失败（可能超出容量）', e);
-    toast('记录库写入失败，可能已满；建议先导出记录', 'error');
+    if (!DB_FAILED_ONCE) {
+      DB_FAILED_ONCE = true;
+      toast('记录库写入失败：浏览器存储已满。请先导出记录，再清理旧记录', 'error');
+    }
   }
 }
+
+function scheduleDBWrite() {
+  DB_DIRTY = true;
+  if (DB_TIMER) clearTimeout(DB_TIMER);
+  DB_TIMER = setTimeout(flushDB, 400);
+}
+
+function flushDB() {
+  if (!DB_DIRTY || !DB || DB_BACKEND !== 'idb' || !DB_IDB) return;
+  DB_DIRTY = false;
+  if (DB_TIMER) { clearTimeout(DB_TIMER); DB_TIMER = null; }
+  var snap = JSON.stringify(DB);
+  if (snap.length < 1500000) {
+    try { window.localStorage.setItem(DB_KEY, snap); } catch (e) { /* ignore */ }
+  }
+  idbReq('readwrite', function (s) { return s.put(snap, DB_KEY_IDB); }).catch(function (e) {
+    warn('记录库写入 IndexedDB 失败，回退 localStorage', e);
+    try {
+      window.localStorage.setItem(DB_KEY, JSON.stringify(DB));
+    } catch (e2) {
+      if (!DB_FAILED_ONCE) {
+        DB_FAILED_ONCE = true;
+        toast('记录库写入失败：存储已满，建议先导出记录', 'error');
+      }
+    }
+  });
+}
+
+window.addEventListener('pagehide', function () { try { flushDB(); } catch (e) { /* ignore */ } });
+document.addEventListener('visibilitychange', function () {
+  if (document.visibilityState === 'hidden') { try { flushDB(); } catch (e) { /* ignore */ } }
+});
 
 function recKey(site, id) {
   return String(site) + '|' + String(id);
@@ -1760,6 +1857,17 @@ function charsFromCtx() {
   return [];
 }
 
+// 删掉一张卡后只在内存列表里摘掉它，不做整库刷新（refreshCharacterList 会重拉几十 MB，手机上很容易闪退）
+function dropCharFromCtx(avatar) {
+  try {
+    var S = st();
+    if (!S || !Array.isArray(S.characters) || !avatar) return;
+    for (var i = 0; i < S.characters.length; i++) {
+      if (String(S.characters[i].avatar || '') === String(avatar)) { S.characters.splice(i, 1); return; }
+    }
+  } catch (e) { /* ignore */ }
+}
+
 // 记录 → 角色库里那张卡：先按 avatar 精确匹配，再按卡名匹配（兼容 avatar 存错/被宿主改名的旧记录）
 function matchRecChar(chars, rec) {
   if (!chars || !chars.length || !rec) return null;
@@ -1790,17 +1898,10 @@ function healRecAvatarSyncLookup(rec, chars) {
   return hit.avatar;
 }
 
-// 记录里的 avatar 失效时自愈：用当前角色列表（必要时刷新一次）重新绑定，并把新 avatar 写回记录。
+// 记录里的 avatar 失效时自愈：只用已经加载的前端列表重新绑定（不再整库重拉，避免手机上闪退）
 async function healRecAvatar(rec) {
   if (!rec) return '';
   var hit = matchRecChar(charsFromCtx(), rec);
-  if (!hit) {
-    try { await refreshCharacterList(); } catch (e) { /* ignore */ }
-    hit = matchRecChar(charsFromCtx(), rec);
-  }
-  if (!hit) {
-    try { hit = matchRecChar(await listCharacters(), rec); } catch (e2) { hit = null; }
-  }
   if (!hit || !hit.avatar) return '';
   if (String(hit.avatar) !== String(rec.avatar || '')) {
     var prev = (rec.prevAvatars || []).slice();
@@ -2050,10 +2151,9 @@ async function fetchCharacterFull(avatar) {
   if (!av) return null;
   var hit = await fetchCharacterFullLight(av);
   if (hit) return hit;
-  try {
-    var chars = await listCharacters();
-    return findCharByAvatar(chars, av);
-  } catch (e) { return null; }
+  // 单卡接口失败时只在已加载的前端列表里找，绝不回退整库 /api/characters/all：
+  // 手机上一张大库全量返回是几十 MB，正是扫描/删除时闪退的来源。
+  return findCharByAvatar(charsFromCtx(), av);
 }
 
 // 轻量版：只打 /api/characters/get 单卡，绝不退回全库列表（导入批处理里就靠它做校验）。
@@ -2377,7 +2477,11 @@ async function importOne(item, opts) {
 
 // ------------------------------- 记录：扫描 / 检查更新 ---------------------
 async function scanLibrary(onProgress) {
-  var chars = await listCharacters();
+  // 优先用前端已经加载好的角色列表；只有在列表为空时才走一次接口。
+  // 老版这里是 listCharacters()（整库 /api/characters/all），大库一次性解析几十 MB，
+  // 手机 WebView 直接被系统杀掉，于是“扫描扫到一半闪退”。
+  var chars = charsFromCtx();
+  if (!chars.length) chars = await listCharacters();
   if (!chars.length) return { total: 0, added: 0, bound: 0 };
   var db = loadDB();
   var byFp = {};
@@ -2389,6 +2493,13 @@ async function scanLibrary(onProgress) {
   for (var i = 0; i < chars.length; i++) {
     var c = chars[i];
     var d = cardDataOf(c);
+    // 前端列表常是浅数据（没有 first_mes/description）：只对缺字段的单张补读，逐张来，不整库重拉
+    if (!d.first_mes && !d.description) {
+      try {
+        var full = await fetchCharacterFullLight(c.avatar);
+        if (full) { c = full; d = cardDataOf(full); }
+      } catch (e) { /* 读不到就按现有字段登记 */ }
+    }
     var name = d.name || c.name || '未命名';
     var first = d.first_mes || '';
     var desc = d.description || '';
@@ -2409,6 +2520,7 @@ async function scanLibrary(onProgress) {
       var old = db.items[key];
       old.tags = (d.tags || []).slice(0, 8).map(function (t) { return String(t); });
       old.desc = clip(String(desc).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160);
+      if (!old.avatar && c.avatar) { old.avatar = c.avatar; bound++; }
     }
     var hit = byFp[fpFull];
     if (hit) {
@@ -2420,9 +2532,13 @@ async function scanLibrary(onProgress) {
       hit.avatar = c.avatar || '';
       bound++;
     }
-    if (onProgress && i % 20 === 0) onProgress(i + 1, chars.length);
+    if (i % 20 === 0) {
+      if (onProgress) onProgress(i + 1, chars.length);
+      await sleep(0); // 让出主线程，避免一次循环把 UI 卡死
+    }
   }
   saveDB();
+  flushDB();
   return { total: chars.length, added: added, bound: bound };
 }
 
@@ -2681,6 +2797,12 @@ var BROWSE_HTML = [
   '        <button class="ch-btn ch-btn-primary" id="ch-update-all" hidden>应用全部更新</button>',
   '      </div>',
   '      <div class="ch-status" id="ch-rec-status"></div>',
+  '      <div class="ch-row ch-row-wrap ch-selbar">',
+  '        <button class="ch-btn ch-btn-mini" id="ch-rec-selall">全选本页</button>',
+  '        <button class="ch-btn ch-btn-mini" id="ch-rec-selnone">取消全选</button>',
+  '        <button class="ch-btn ch-btn-mini ch-danger" id="ch-rec-delsel">删除所选</button>',
+  '        <span class="ch-hint" id="ch-rec-selinfo">未选</span>',
+  '      </div>',
   '      <div class="ch-pager" id="ch-rec-pager-top"></div>',
   '      <div class="ch-list ch-rec-list" id="ch-rec-list"></div>',
   '      <div class="ch-pager" id="ch-rec-pager"></div>',
@@ -2930,6 +3052,9 @@ function buildUI() {
   $('ch-rebind').addEventListener('click', function () { doRebindAll(); });
   $('ch-checkup').addEventListener('click', function () { doCheckUpdates(); });
   $('ch-update-all').addEventListener('click', function () { applyAllUpdates(); });
+  $('ch-rec-selall').addEventListener('click', function () { selectRecPage(); });
+  $('ch-rec-selnone').addEventListener('click', function () { clearRecSel(); });
+  $('ch-rec-delsel').addEventListener('click', function () { deleteSelectedRecs(); });
   $('ch-export').addEventListener('click', doExport);
   $('ch-importfile').addEventListener('click', function () { $('ch-file').click(); });
   $('ch-file').addEventListener('change', doImportFile);
@@ -3488,6 +3613,7 @@ async function importSelection() {
   UI.busy = false;
   setImportBtnBusy(false);
   updateSelInfo();
+  flushDB(); // 整批立即落盘，避免用户导入完马上退出丢掉台账
   // 整批结束再刷一次前端角色列表（进入聊天靠它拿 avatar → id）
   try { await refreshCharacterList(); } catch (e2) { /* ignore */ }
   var summary = '完成：新建 ' + stats.created + '，更新 ' + stats.updated + '，跳过 ' + stats.skip + (stats.error ? ('，失败 ' + stats.error) : '');
@@ -3498,7 +3624,7 @@ async function importSelection() {
 }
 
 // ------------------------------- 记录 = 角色卡管理 ------------------------
-var REC = { page: 1, kw: '', seed: 0 };
+var REC = { page: 1, kw: '', seed: 0, sel: {} };
 
 var SORT_LABELS = {
   updated: '最近更新',
@@ -3662,14 +3788,18 @@ async function renderRecs() {
   if (!all.length) {
     list.appendChild(el('div', 'ch-empty', '还没有记录。点「扫描角色库」把现有卡登记进来，或先去浏览页导入。'));
     renderPager(0, size, REC.page);
+    updateRecSelInfo();
     return;
   }
   if (!filtered.length) {
     list.appendChild(el('div', 'ch-empty', '没有匹配「' + REC.kw + '」的卡'));
     renderPager(0, size, REC.page);
+    updateRecSelInfo();
     return;
   }
   slice.forEach(function (rec) { list.appendChild(recRow(rec)); });
+  REC.sliceKeys = slice.map(function (r) { return recKey(r.site, r.id); });
+  updateRecSelInfo();
   renderPager(filtered.length, size, REC.page);
 
   var ub = $('ch-update-all');
@@ -3743,7 +3873,27 @@ async function openChatWith(rec) {
 
 function recRow(rec) {
   var row = el('div', 'ch-card ch-card-rec');
-  row.setAttribute('data-key', recKey(rec.site, rec.id));
+  var rk = recKey(rec.site, rec.id);
+  row.setAttribute('data-key', rk);
+
+  var sel = document.createElement('input');
+  sel.type = 'checkbox';
+  sel.className = 'ch-selbox';
+  sel.checked = !!REC.sel[rk];
+  sel.title = '选中这条记录';
+  sel.addEventListener('click', function (e) {
+    e.stopPropagation();
+    REC.sel[rk] = sel.checked;
+    updateRecSelInfo();
+  });
+  row.appendChild(sel);
+  // 手机上没有方便的小复选框，点卡片空白处也能勾选
+  row.addEventListener('click', function (e) {
+    if (e.target && e.target.closest && e.target.closest('button, input, a')) return;
+    sel.checked = !sel.checked;
+    REC.sel[rk] = sel.checked;
+    updateRecSelInfo();
+  });
 
   var cover = el('div', 'ch-thumb');
   if (rec.avatar) {
@@ -4009,9 +4159,11 @@ async function deleteRecDialog(rec) {
   if (!v) return;
   if (v === 'both') {
     try {
-      await deleteCharacter(rec.avatar, true);
+      if (String(rec.avatar || '').trim()) {
+        await deleteCharacter(rec.avatar, true);
+      }
       invalidateLibrary();
-      try { await refreshCharacterList(); } catch (e) { /* ignore */ }
+      dropCharFromCtx(rec.avatar);
     } catch (e) {
       flash('删卡失败：' + errMsg(e), 4200, 'error');
       return;
@@ -4020,6 +4172,76 @@ async function deleteRecDialog(rec) {
   delRec(rec.site, rec.id);
   flash(v === 'both' ? '已删除记录和角色卡' : '已删除记录', 2800, 'success');
   renderRecs();
+}
+
+// 多选删除：勾选若干条记录（可跨页），全选本页只是快速批量勾选
+function recSelKeys() {
+  return Object.keys(REC.sel).filter(function (k) { return REC.sel[k]; });
+}
+
+function updateRecSelInfo() {
+  var n = recSelKeys().length;
+  var info = $('ch-rec-selinfo');
+  if (info) info.textContent = n ? ('已选 ' + n + ' 条') : '未选';
+  var del = $('ch-rec-delsel');
+  if (del) del.disabled = !n;
+}
+
+function selectRecPage() {
+  var keys = REC.sliceKeys || [];
+  if (!keys.length) { flash('当前页没有可选的卡', 2200, 'warn'); return; }
+  keys.forEach(function (k) { REC.sel[k] = true; });
+  renderRecs();
+  flash('已勾选本页 ' + keys.length + ' 条', 2200, 'info');
+}
+
+function clearRecSel() {
+  REC.sel = {};
+  renderRecs();
+  flash('已取消勾选', 1800, 'info');
+}
+
+async function deleteSelectedRecs() {
+  if (UI.busy) return;
+  var keys = recSelKeys();
+  if (!keys.length) { flash('先勾选要删除的记录', 2400, 'warn'); return; }
+  var db = loadDB();
+  var recs = keys.map(function (k) { return db.items[k]; }).filter(Boolean);
+  if (!recs.length) { REC.sel = {}; renderRecs(); return; }
+  var withCard = recs.filter(function (r) { return String(r.avatar || '').trim(); }).length;
+  var v = await askChoice({
+    title: '删除 ' + recs.length + ' 条记录',
+    detail: '其中 ' + withCard + ' 条绑定了角色库里的卡。可以只清台账，也可以连角色卡一起删（聊天记录保留）。',
+    buttons: [
+      { label: '取消', value: null, kind: 'ghost' },
+      { label: '只删记录', value: 'rec' },
+      { label: '连角色卡一起删', value: 'both', kind: 'danger' }
+    ]
+  });
+  if (!v) return;
+  UI.busy = true;
+  var ok = 0, fail = 0;
+  for (var i = 0; i < recs.length; i++) {
+    var r = recs[i];
+    if (v === 'both' && String(r.avatar || '').trim()) {
+      try {
+        await deleteCharacter(r.avatar, true);
+        dropCharFromCtx(r.avatar);
+      } catch (e) {
+        fail++;
+        log('批量删卡失败', r.name, errMsg(e));
+      }
+    }
+    delRec(r.site, r.id);
+    ok++;
+    if (i % 10 === 0) await sleep(0);
+  }
+  UI.busy = false;
+  REC.sel = {};
+  flushDB();
+  invalidateLibrary();
+  renderRecs();
+  flash('已删除 ' + ok + ' 条记录' + (fail ? ('，' + fail + ' 张角色卡没删掉（头像对不上或无权限）') : ''), 4200, fail ? 'error' : 'success');
 }
 
 async function applyAllUpdates() {
@@ -4280,6 +4502,22 @@ async function extRepoReadable() {
   } catch (e) { return false; }
 }
 
+// 远端 manifest 上的版本号（用来兜住宿主 /api/extensions/update 误报“已最新”）
+async function fetchRemoteVersion() {
+  try {
+    var r = await fetch(EXT_RAW + 'manifest.json?t=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) return '';
+    var j = await r.json();
+    return String((j && j.version) || '');
+  } catch (e) { return ''; }
+}
+
+function verNum(v) {
+  var p = String(v || '').replace(/^v/i, '').split('.');
+  var a = parseInt(p[0], 10) || 0, b = parseInt(p[1], 10) || 0, c = parseInt(p[2], 10) || 0;
+  return a * 10000 + b * 100 + c;
+}
+
 async function extApi(path, body) {
   var out = { ok: false, status: 0, text: '' };
   try {
@@ -4305,14 +4543,24 @@ async function runSelfUpdate() {
   if (btn) btn.disabled = true;
   try {
     say2('正在检查更新…');
+    var remoteVer = await fetchRemoteVersion();
+    var remoteNewer = !!remoteVer && verNum(remoteVer) > verNum(VERSION);
     var up = await extApi('/api/extensions/update', { extensionName: 'card-harbor', global: false });
     if (!up.ok && up.status === 403) up = await extApi('/api/extensions/update', { extensionName: 'card-harbor', global: true });
     if (up.ok) {
       var j = null;
       try { j = JSON.parse(up.text); } catch (e) { j = null; }
-      if (j && j.isUpToDate) { say2('已经是最新版（v' + VERSION + '）'); return; }
-      say2('已更新到 ' + ((j && j.shortCommitHash) || '最新版本') + '，刷新页面后生效');
-      return;
+      if (j && j.isUpToDate) {
+        // 宿主有时拿本地 git 判断“已最新”，但远端 manifest 明确有更高版本 → 别信它，走删旧装新
+        if (!remoteNewer) {
+          say2('已经是最新版（v' + VERSION + (remoteVer ? ' / 远端 v' + remoteVer : '') + '）');
+          return;
+        }
+        say2('远端已是 v' + remoteVer + '，本地还是 v' + VERSION + '，准备重装…');
+      } else {
+        say2('已更新到 ' + ((j && j.shortCommitHash) || '最新版本') + '，刷新页面后生效');
+        return;
+      }
     }
     // 原生更新不可用（不是 git 目录 / 仓库私有）→ 先确认仓库可匿名读取，再删旧装新
     var readable = await extRepoReadable();
@@ -4378,6 +4626,8 @@ function boot() {
   buildUI();
   mountSettingsEntry();
   log('已加载 v' + VERSION + '，记录 ' + recCount() + ' 条');
+  // 界面先用 localStorage 里的旧副本秒开，再异步切到 IndexedDB（有更新的数据会自动重渲染）
+  initDB().catch(function (e) { warn('记录库初始化失败', e); });
 }
 
 if (document.readyState === 'loading') {
@@ -4388,6 +4638,9 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
+
+
 
 
 

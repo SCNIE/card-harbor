@@ -1,5 +1,20 @@
 # 角色卡仓库 · Card Harbor
 
+## 1.4.14
+
+- 世界书通用转换（SoulAI / Chub 共用）修三处：
+  - `content` 不再做 HTML 转纯文本。SoulAI 的 `<status_bar>` / `<Status>` 占位符、Chub 的面板 HTML 都属于正文，之前会被 `htmlToText` 吃掉。
+  - 条目标题补认 `name` 字段。SoulAI 的 `comment` 是空的、标题在 `name`（如「状态栏定义」「空行分割器」），之前全部退化成「条目 N」。
+  - 只有正文、没有触发词/标题的空条目不再被丢弃，保持原条目顺序与编号；纯空条目仍然不写入。
+- SoulAI：没有 `keys` 但有正文的条目自动补 `constant: true`。源数据 1170 条世界书里有 821 条「无 keys + constant=false」，导入酒馆后永远不会触发；这些本来就是状态栏/规则/开头类常驻内容。
+- SoulAI 标签不再截断到 16 字（`接定制/拜师+3930232425（…` 这类会被切）；条数上限 12 不变。
+- Chub：
+  - `description` 原样保留卡内 HTML（面板、配图、样式），不再转纯文本；之前一张 23KB 的描述会掉成 6.6KB，12 张配图全丢。
+  - 世界书名称改用 `embedded_lorebook.name`（如 `Ruby's lorebook`），不再统一叫「角色名 世界书」；有原始描述时一并写入。
+  - `tags` 取完整 `topics`，不再截 16 字、不再只留 20 个（热门卡常有 50+ 标签）。
+  - `first_mes` 没有 `first_message` 时不再拿整段 description 顶替（避免开场白重复整份设定）；`example_dialogs` 支持数组。
+- 字段核对方式：SoulAI 取 `cards.jsonl` 原始记录 25 条，与 `soulai_hall_crawler.py` 的 `to_ccv2()` 逐字段比对；世界书正文、标题、位置、启用、插入顺序全部一致（差异仅为脚本把 `keys` 留成字符串、本扩展转成了数组）。Chub 取网关 8 张真实卡（含 14 条世界书、59 标签的样本）跑通映射。
+
 ## 1.4.13
 
 - 蜜丝卡字段落位重新对齐 `py-work/miss/missai_to_st.py` 的 `build_st_card()`，以 `dsh-archive` 里已导入的存档卡逐字段核对过：

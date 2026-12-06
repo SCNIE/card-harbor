@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.4.13';
+var VERSION = '1.4.14';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -597,11 +597,12 @@ function splitTagString(s) {
     .filter(Boolean);
 }
 
-function uniqTags(list, limit) {
+function uniqTags(list, limit, keepFull) {
   var seen = {};
   var out = [];
   list.forEach(function (t) {
-    var s = String(t || '').replace(/^#+/, '').trim().slice(0, 16);
+    var s = String(t || '').replace(/^#+/, '').trim();
+    if (!keepFull) s = s.slice(0, 16);
     if (!s) return;
     var k = s.toLowerCase();
     if (seen[k]) return;
@@ -1153,12 +1154,15 @@ function buildBook(entries, name, source) {
   var dropped = 0;
   (entries || []).forEach(function (e, i) {
     if (!e || typeof e !== 'object') { dropped++; return; }
-    var content = e.content || '';
-    if (typeof content === 'string' && content.indexOf('<') >= 0) content = htmlToText(content);
+    // 条目正文原样保留：SoulAI 的 <status_bar>、Chub 的 HTML 面板都是正文的一部分，
+    // 转成纯文本会破坏占位符与格式。
+    var content = typeof e.content === 'string' ? e.content
+      : (e.content === null || e.content === undefined ? '' : String(e.content));
     var keys = normKeys(e.keys);
-    var comment = String(e.comment || e.entryName || '').trim();
-    if (!keys.length && !comment) comment = '条目 ' + (i + 1);
-    if (!content && !keys.length) { dropped++; return; }
+    // name 是 SoulAI/Chub 世界书条目的标题字段，comment 为空时必须用它，否则标题会丢。
+    var rawComment = String(e.comment || e.entryName || e.name || '').trim();
+    if (!content && !keys.length && !rawComment) { dropped++; return; }
+    var comment = rawComment;
     var cs = !!e.caseSensitive;
     var ext = { case_sensitive: cs };
     if (typeof e.selectiveLogic === 'number') ext.selectiveLogic = e.selectiveLogic;
@@ -1169,7 +1173,7 @@ function buildBook(entries, name, source) {
       id: i,
       keys: keys,
       secondary_keys: normKeys(e.secondaryKeys),
-      comment: comment || (keys[0] || ('条目 ' + (i + 1))),
+      comment: comment || keys[0] || '',
       content: content,
       constant: !!e.constant,
       selective: !!e.selective,
@@ -1567,11 +1571,18 @@ function mapSoulai(d, level) {
     if (u || r) ex.push('{{user}}: ' + u + '\n{{char}}: ' + r);
   });
 
-  var tags = uniqTags(splitTagString(d.aiTags).concat(splitTagString(d.hideTags)), 12);
+  var tags = uniqTags(splitTagString(d.aiTags).concat(splitTagString(d.hideTags)), 12, true);
   var name = String(d.roleName || d.name || '').trim() || '未命名';
   var creator = String(d.creatorName || d.author || d.creator || '').trim();
   var wb = Array.isArray(d.aiWorldBook) ? d.aiWorldBook : [];
   var book = cfg.withBook ? buildBook(wb, name, 'SoulAI') : null;
+  if (book) {
+    // SoulAI 的常驻条目（状态栏/规则/开头）通常没有触发词，源数据里 constant 又是 0。
+    // 这种条目在酒馆里既无 keys 又非常量，等于永远不生效，因此这里补成常驻。
+    book.entries.forEach(function (e) {
+      if (!e.keys.length && e.content) e.constant = true;
+    });
+  }
 
   var notes = String(d.publishRemark || '').trim();
   if (level === 'anon') {
@@ -1679,20 +1690,28 @@ function mapChub(node) {
   var creator = fullPath.split('/')[0] || '';
   var name = String(def.name || node.name || '').trim() || '未命名';
 
+  // Chub 的 description 本身就是卡内 HTML（面板、配图、样式），酒馆也会渲染 HTML，
+  // 不能像蜜丝整页那样转纯文本，否则图片和排版会全部丢失。
   var desc = String(def.description || '').trim();
-  if (desc.indexOf('<') >= 0) desc = htmlToText(desc);
   var first = String(def.first_message || '').trim();
   var altRaw = Array.isArray(def.alternate_greetings) ? def.alternate_greetings : [];
   var alts = altRaw.map(function (g) { return String(g || '').trim(); }).filter(Boolean);
-  var mes = String(def.example_dialogs || '').trim();
+  var mesRaw = def.example_dialogs;
+  var mes = Array.isArray(mesRaw)
+    ? mesRaw.map(function (x) { return String(x || '').trim(); }).filter(Boolean).join('\n\n')
+    : String(mesRaw || '').trim();
 
   var topics = Array.isArray(node.topics) ? node.topics : [];
-  var tags = uniqTags(topics.map(function (t) { return String(t || ''); }), 20);
+  var tags = uniqTags(topics.map(function (t) { return String(t || ''); }), 9999, true);
 
   var lb = def.embedded_lorebook;
   var book = null;
   if (cfg.withBook && lb && Array.isArray(lb.entries) && lb.entries.length) {
     book = buildBook(chubBookEntries(lb.entries), name, 'Chub.ai');
+    if (book) {
+      if (lb.name) book.name = String(lb.name).trim();
+      if (lb.description) book.description = String(lb.description).trim();
+    }
   }
 
   var ext = {
@@ -1727,7 +1746,8 @@ function mapChub(node) {
       description: desc,
       personality: String(def.personality || def.tavern_personality || '').trim(),
       scenario: String(def.scenario || '').trim(),
-      first_mes: first || desc,
+      // 没有 first_message 时不能拿整段 description 顶替开场白，否则开场白会重复整份设定。
+      first_mes: first,
       mes_example: mes,
       creator_notes: String(node.tagline || '').trim(),
       system_prompt: String(def.system_prompt || '').trim(),

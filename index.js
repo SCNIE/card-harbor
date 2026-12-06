@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.4.6';
+var VERSION = '1.4.7';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -1869,17 +1869,31 @@ function dropCharFromCtx(avatar) {
 }
 
 // 记录 → 角色库里那张卡：先按 avatar 精确匹配，再按卡名匹配（兼容 avatar 存错/被宿主改名的旧记录）
+// 记录 → 角色卡的匹配。手机上前端列表经常是浅数据（没有 first_mes/description），
+// 名字还可能被站点加了空格、HTML 实体、全半角差异，所以按 文件 → 全指纹 → 主指纹 → 名字 逐级降级。
 function matchRecChar(chars, rec) {
   if (!chars || !chars.length || !rec) return null;
   if (rec.avatar) {
     var c = findCharByAvatar(chars, rec.avatar);
     if (c) return c;
   }
-  var name = String(rec.name || '').trim();
-  if (!name) return null;
+  var fpFull = String(rec.fpFull || '');
+  var fpMain = String(rec.fpMain || '');
+  if (fpFull || fpMain) {
+    for (var j = 0; j < chars.length; j++) {
+      var dj = cardDataOf(chars[j]);
+      if (!dj.first_mes && !dj.description) continue;
+      try {
+        if (fpFull && fpFullOf(dj.name, dj.first_mes || '', dj.description || '') === fpFull) return chars[j];
+        if (fpMain && fpMainOf(dj.name, dj.first_mes || '') === fpMain) return chars[j];
+      } catch (e) { /* ignore */ }
+    }
+  }
+  var target = fpNorm(rec.name || '');
+  if (!target) return null;
   for (var i = 0; i < chars.length; i++) {
     var d = cardDataOf(chars[i]);
-    if (String(d.name || chars[i].name || '').trim() === name) return chars[i];
+    if (fpNorm(d.name || chars[i].name || '') === target) return chars[i];
   }
   return null;
 }
@@ -1911,6 +1925,76 @@ async function healRecAvatar(rec) {
     putRec(rec);
   }
   return hit.avatar;
+}
+
+// 导入一条记录时的 avatar 兜底：站点卡片已经建进酒馆，但宿主没回文件名、
+// 或者旧记录本来就没绑定，就按 卡名/指纹 在已加载的角色列表里找回一张真实存在的卡。
+async function bindAvatarFor(card, hint) {
+  var av = normalizeAvatar(hint || '');
+  if (av) return av;
+  var d = (card && card.data) || {};
+  var name = d.name || '';
+  if (!name) return '';
+  var fake = { name: name, fpMain: fpMainOf(name, d.first_mes || ''), fpFull: fpFullOf(name, d.first_mes || '', d.description || '') };
+  var chars = charsFromCtx();
+  var hit = matchRecChar(chars, fake);
+  if (hit && hit.avatar) return String(hit.avatar);
+  // 前端列表是空的（冷启动/大库还没加载完）时，才刷新一次列表再看
+  if (!chars.length) {
+    try { await refreshCharacterList(); } catch (e) { /* ignore */ }
+    hit = matchRecChar(charsFromCtx(), fake);
+    if (hit && hit.avatar) return String(hit.avatar);
+  }
+  var byName = await resolveAvatarByName(name);
+  return byName || '';
+}
+
+// 同一张站点卡重复导入时，别把用户的收藏/备注/添加时间冲掉
+function putRecMerged(rec) {
+  if (!rec || !rec.site || !rec.id) return null;
+  var old = getRec(rec.site, rec.id);
+  if (old) {
+    rec.fav = old.fav;
+    rec.favAt = old.favAt;
+    rec.note = old.note;
+    rec.at = old.at || rec.at;
+    rec.usedAt = old.usedAt || rec.usedAt;
+    if (!rec.cover) rec.cover = old.cover;
+    if (!rec.hash) rec.hash = old.hash;
+    if (!(rec.prevAvatars && rec.prevAvatars.length)) rec.prevAvatars = old.prevAvatars || [];
+    if (rec.updateAvailable === undefined) rec.updateAvailable = old.updateAvailable;
+    // 只有明确取到新头像才算换绑，否则沿用旧记录里的绑定
+    if (!rec.avatar) rec.avatar = old.avatar || '';
+  }
+  return putRec(rec);
+}
+
+// 记录里挂着空 avatar（列表显示「无卡」）时，用现成角色列表统一补绑一次。
+// 不联网、不整库重拉：找不到就留着，等用户点「修复绑定」再试。
+async function healEmptyAvatars() {
+  var recs = allRecs().filter(function (r) { return !r.avatar; });
+  if (!recs.length) return 0;
+  var chars = charsFromCtx();
+  if (!chars.length) {
+    try { await refreshCharacterList(); } catch (e) { /* ignore */ }
+    chars = charsFromCtx();
+  }
+  if (!chars.length) return 0;
+  var fixed = 0;
+  recs.forEach(function (r) {
+    var hit = matchRecChar(chars, r);
+    if (hit && hit.avatar) {
+      r.avatar = String(hit.avatar);
+      r.prevAvatars = [];
+      putRec(r);
+      fixed++;
+    }
+  });
+  if (fixed) {
+    try { renderRecs(); } catch (e) { /* ignore */ }
+    try { if (typeof flushDB === 'function') flushDB().catch(function () {}); } catch (e2) { /* ignore */ }
+  }
+  return fixed;
 }
 
 function formBodyOf(card) {
@@ -2365,6 +2449,8 @@ function recFromMapped(item, mapped, avatar, extra) {
     fpMain: fpMainOf(d.name, d.first_mes || ''),
     fpFull: fpFullOf(d.name, d.first_mes || '', d.description || ''),
     avatar: avatar || '',
+    // 站点封面原图：卡还没绑上（或头像文件丢了）时，记录列表先拿它顶上
+    cover: (mapped.meta && mapped.meta.avatarUrl) || '',
     chars: (d.tags || []).length,
     hasBook: !!d.character_book,
     // 列表渲染只读这里的快照，不去碰角色卡本体（卡多时不卡顿）
@@ -2410,9 +2496,10 @@ async function importOne(item, opts) {
 
   try {
     if (dup.kind === 'same') {
-      putRec(recFromMapped(item, mapped, (dup.rec && dup.rec.avatar) || ''));
+      var avSame = await bindAvatarFor(card, (dup.rec && dup.rec.avatar) || '');
+      putRecMerged(recFromMapped(item, mapped, avSame));
       out.ok = true; out.status = 'skip'; out.msg = '内容未变化，已跳过';
-      out.avatar = (dup.rec && dup.rec.avatar) || null;
+      out.avatar = avSame || null;
       return out;
     }
 
@@ -2420,51 +2507,54 @@ async function importOne(item, opts) {
       var blobU = await avatar();
       if (cfg.updateMode === 'copy') {
         // 另存为新卡：老卡留着当存档，台账改为指向新卡
-        var avCopy = await createWithFallback(card, blobU);
+        var avCopy = await bindAvatarFor(card, await createWithFallback(card, blobU));
         var prev = (dup.rec.prevAvatars || []).slice();
         if (dup.rec.avatar) prev.push(dup.rec.avatar);
-        putRec(recFromMapped(item, mapped, avCopy, { prevAvatars: prev }));
+        putRecMerged(recFromMapped(item, mapped, avCopy, { prevAvatars: prev }));
         out.ok = true; out.status = 'created'; out.avatar = avCopy;
         out.msg = '站点有更新，已另存为新卡（旧版保留）';
         return out;
       }
       var r = await updateExisting(dup.rec, card, blobU);
       if (r.mode === 'recreate') {
-        var av0 = await createWithFallback(card, blobU);
-        putRec(recFromMapped(item, mapped, av0));
+        var av0 = await bindAvatarFor(card, await createWithFallback(card, blobU));
+        putRecMerged(recFromMapped(item, mapped, av0));
         out.ok = true; out.status = 'created'; out.avatar = av0;
         out.msg = '原卡已不在库里，按新卡导入';
         return out;
       }
-      putRec(recFromMapped(item, mapped, r.avatar || dup.rec.avatar));
-      out.ok = true; out.status = 'updated'; out.avatar = r.avatar || dup.rec.avatar;
+      var avU = await bindAvatarFor(card, r.avatar || dup.rec.avatar);
+      putRecMerged(recFromMapped(item, mapped, avU));
+      out.ok = true; out.status = 'updated'; out.avatar = avU;
       out.msg = r.mode === 'edit' ? '已原地更新' : '已替换更新（聊天记录保留）';
       return out;
     }
 
     if (dup.kind === 'content' && opts.mode !== 'force') {
-      putRec(recFromMapped(item, mapped, (dup.rec && dup.rec.avatar) || ''));
+      var avC = await bindAvatarFor(card, (dup.rec && dup.rec.avatar) || '');
+      putRecMerged(recFromMapped(item, mapped, avC));
       out.ok = true; out.status = 'skip';
       out.msg = '库里已有内容相同的《' + ((dup.rec && dup.rec.name) || '') + '》，已跳过';
-      out.avatar = (dup.rec && dup.rec.avatar) || null;
+      out.avatar = avC || null;
       return out;
     }
 
     if (dup.kind === 'library' && opts.mode !== 'force') {
       var libChar = dup.char;
-      putRec(recFromMapped(item, mapped, libChar.avatar));
+      var avL = await bindAvatarFor(card, libChar.avatar);
+      putRecMerged(recFromMapped(item, mapped, avL));
       out.ok = true; out.status = 'skip';
       out.msg = '角色库里已有这张卡，已登记记录';
-      out.avatar = libChar.avatar;
+      out.avatar = avL || null;
       return out;
     }
 
     var blob = await avatar();
-    var newAvatar = await createWithFallback(card, blob);
+    var newAvatar = await bindAvatarFor(card, await createWithFallback(card, blob));
     if (!newAvatar) {
       throw new Error('卡已经建进去了，但拿不到头像文件名（无法在记录里进入/编辑），这轮先不登记');
     }
-    putRec(recFromMapped(item, mapped, newAvatar));
+    putRecMerged(recFromMapped(item, mapped, newAvatar));
     out.ok = true; out.status = 'created'; out.avatar = newAvatar;
     out.msg = dup.kind === 'suspect' ? '名称/开场白相近但内容不同，作为新卡导入'
       : (dup.kind === 'content' ? '按你的要求重复导入了一张' : '已导入');
@@ -2537,6 +2627,14 @@ async function scanLibrary(onProgress) {
       await sleep(0); // 让出主线程，避免一次循环把 UI 卡死
     }
   }
+  // 指纹对不上的（站点改过名、卡在酒馆里被编辑过）再按名字宽松对一次，
+  // 这一轮之后还显示「无卡」就真的是卡不在库里了
+  Object.keys(db.items).forEach(function (k) {
+    var r = db.items[k];
+    if (!r || r.site === 'local' || r.avatar) return;
+    var hitName = matchRecChar(chars, r);
+    if (hitName && hitName.avatar) { r.avatar = String(hitName.avatar); bound++; }
+  });
   saveDB();
   flushDB();
   return { total: chars.length, added: added, bound: bound };
@@ -3618,7 +3716,11 @@ async function importSelection() {
   flushDB(); // 整批立即落盘，避免用户导入完马上退出丢掉台账
   // 整批结束再刷一次前端角色列表（进入聊天靠它拿 avatar → id）
   try { await refreshCharacterList(); } catch (e2) { /* ignore */ }
+  // 列表新鲜了：把还没绑上头像的记录补绑一次（显示「无卡」的都在这批里修掉）
+  var healed = 0;
+  try { healed = await healEmptyAvatars(); } catch (e3) { /* ignore */ }
   var summary = '完成：新建 ' + stats.created + '，更新 ' + stats.updated + '，跳过 ' + stats.skip + (stats.error ? ('，失败 ' + stats.error) : '');
+  if (healed) summary += '，补绑头像 ' + healed;
   setStatus(summary, stats.error ? 'error' : '');
   showProgress(total, total, summary);
   flash(summary, 5200, stats.error ? 'error' : 'success');
@@ -3810,6 +3912,13 @@ async function renderRecs() {
     ub.hidden = !n;
     ub.textContent = n ? ('应用全部更新（' + n + '）') : '应用全部更新';
   }
+  // 记录里还有挂着空 avatar 的：趁列表刚渲染完补绑一次（30 秒内不重复，
+  // 免得每次翻页都跑一遍；补上后会再次 renderRecs 把图刷出来）
+  var needHeal = all.some(function (r) { return !r.avatar; });
+  if (needHeal && (!REC.healAt || Date.now() - REC.healAt > 30000)) {
+    REC.healAt = Date.now();
+    setTimeout(function () { healEmptyAvatars().catch(function () {}); }, 0);
+  }
 }
 
 // 从扩展直接进这张卡的聊天：优先用酒馆上下文里的 selectCharacterById，
@@ -3899,6 +4008,13 @@ function recRow(rec) {
     };
     img.src = avatarThumbUrl(rec.avatar);
     cover.appendChild(img);
+  } else if (rec.cover) {
+    // 卡还没绑上，但这条记录是从站点抓来的：先用站点封面占位，免得一排「无卡」空着
+    var cimg = document.createElement('img');
+    cimg.alt = '';
+    lazyCover(cimg, rec.cover);
+    cover.appendChild(cimg);
+    cover.appendChild(el('span', 'ch-thumb-badge', '未绑定'));
   } else {
     cover.appendChild(el('span', 'ch-thumb-empty', '无卡'));
   }
@@ -4697,7 +4813,12 @@ function boot() {
   mountSettingsEntry();
   log('已加载 v' + VERSION + '，记录 ' + recCount() + ' 条');
   // 界面先用 localStorage 里的旧副本秒开，再异步切到 IndexedDB（有更新的数据会自动重渲染）
-  initDB().catch(function (e) { warn('记录库初始化失败', e); });
+  initDB().then(function () {
+    // 打开就顺手补一次：老记录里挂着空 avatar 的，直接用现成角色列表对回来
+    return healEmptyAvatars();
+  }).catch(function (e) { warn('记录库初始化失败', e); });
+  // IndexedDB 打开慢（手机上尤其）时也别等它：本地副本先补一遍
+  setTimeout(function () { healEmptyAvatars().catch(function () {}); }, 1000);
 }
 
 if (document.readyState === 'loading') {
@@ -4708,6 +4829,9 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
+
+
 
 
 

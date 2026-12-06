@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.4.9';
+var VERSION = '1.4.10';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -1207,6 +1207,35 @@ function appendMissing(desc, sections) {
   return d;
 }
 
+// 蜜丝展示页是按 <h2> 分块的（简介 / 在场的人 / 世界一角 / 你的档案 / 开场 / 怎么玩…），
+// 拆成若干块，后面好把「开场」当开场白、其余当设定，别让 description 和 first_mes 撞成同一段。
+function panelSections(html) {
+  var out = [];
+  if (!html) return out;
+  var re = /<h2[^>]*>([\s\S]*?)<\/h2>/gi;
+  var heads = [], m;
+  while ((m = re.exec(html))) heads.push({ title: htmlToText(m[1]).trim(), start: m.index, after: re.lastIndex });
+  for (var i = 0; i < heads.length; i++) {
+    var end = (i + 1 < heads.length) ? heads[i + 1].start : html.length;
+    var text = htmlToText(html.slice(heads[i].after, end)).trim();
+    out.push({ title: heads[i].title, text: text });
+  }
+  return out;
+}
+
+// 没有「开场」标题的老模板：开场白写在 .opening-card__text 里
+function panelOpeningTexts(html) {
+  var out = [];
+  if (!html) return out;
+  var re = /class="[^"]*opening-card__text[^"]*"[^>]*>([\s\S]*?)<\/div>/gi;
+  var m;
+  while ((m = re.exec(html))) {
+    var t = htmlToText(m[1]).trim();
+    if (t) out.push(t);
+  }
+  return out;
+}
+
 function mapMissai(ch) {
   var rawDesc = String(ch.description || '');
   var kind = panelKind(rawDesc);
@@ -1232,6 +1261,15 @@ function mapMissai(ch) {
 
   var greetings = asArray(ch.alternateGreetings).map(function (g) { return String(g || '').trim(); }).filter(Boolean);
   var rawFirst = String(ch.firstMes || '').trim();
+  var secs = panelHtml ? panelSections(panelHtml) : [];
+  var openSec = null, keepSecs = [], metaSecs = [];
+  secs.forEach(function (s) {
+    if (!s.text) return;
+    if (!openSec && /开场|开场白|opening/i.test(s.title)) { openSec = s; return; }
+    if (/怎么玩|玩法|使用说明|说明/.test(s.title)) { metaSecs.push(s); return; }
+    keepSecs.push(s);
+  });
+  var panelOpen = openSec ? [openSec.text] : (panelHtml ? panelOpeningTexts(panelHtml) : []);
   var first = '';
   var source = '';
   var alternate = greetings.slice();
@@ -1239,10 +1277,14 @@ function mapMissai(ch) {
   if (rawFirst) {
     first = rawFirst;
     source = 'firstMes';
-    if (panelHtml) alternate = [panelHtml].concat(greetings);
   } else if (panelHtml && cfg.keepPanel) {
     first = panelHtml;
     source = 'panel:' + kind;
+  } else if (panelOpen.length) {
+    // 展示页里本来就分了「开场」，用它当开场白；其余分块留给 description
+    first = panelOpen[0];
+    source = 'panel-opening';
+    alternate = greetings.concat(panelOpen.slice(1));
   } else if (greetings.length) {
     first = greetings[0];
     source = 'alternateGreetings[0]';
@@ -1256,19 +1298,19 @@ function mapMissai(ch) {
     // 面板没被当作开场白时也保留下来，放进 swipe 第一位
     if (alternate.indexOf(panelHtml) < 0) alternate = [panelHtml].concat(alternate);
   }
-  if (panelHtml && !cfg.keepPanel && source !== 'description-text' && alternate.indexOf(panelHtml) >= 0
-      && !String(alternate[0]).toLowerCase().match(/<script/)) {
-    // 纯静态面板（无脚本）没必要占用 swipe，去掉省一次请求
-    alternate = alternate.filter(function (g) { return g !== panelHtml; });
+  if (!cfg.keepPanel) {
+    // 展示页已经进了 description，别再塞进 swipe 里重复一遍
+    alternate = alternate.filter(function (g) { return g !== panelHtml && g !== rawDesc; });
   }
 
-  var description = cfg.keepPanel ? (rawDesc || summary) : (descText || summary);
+  var description;
+  if (cfg.keepPanel) description = rawDesc || summary;
+  else if (openSec && keepSecs.length) description = keepSecs.map(function (s) { return s.text; }).join('\n\n');
+  else description = descText || summary;
   if (source === 'description-text' && !cfg.keepPanel && cfg.trimDesc !== false) {
     description = trimDescWhenGreetingIsDesc(description, 300);
   }
-  if (pd.parts.world && description.indexOf(pd.parts.world) < 0) {
-    description = description ? (description + '\n\n' + pd.parts.world) : pd.parts.world;
-  }
+  var scenarioText = String(ch.scenario || '').trim() || pd.parts.world;
 
   var personality = String(ch.personality || '').trim() || pd.parts.identity;
   var systemPrompt = String(ch.systemPrompt || '').trim() || pd.parts.system;
@@ -1285,6 +1327,11 @@ function mapMissai(ch) {
   // 详情接口里 creator 常常是数字 ID，别把 ID 当作者名；作者名从列表项补
   var creator = String(ch.authorName || (typeof ch.creator === 'string' ? ch.creator : '') || '').trim();
   var notes = String(ch.creatorComment || '').trim() || summary;
+  if (metaSecs.length) {
+    // 「怎么玩 / 使用说明」这类说明放备注，不占 description 的 token
+    var metaTxt = metaSecs.map(function (s) { return '【' + s.title + '】\n' + s.text; }).join('\n\n');
+    notes = notes ? (notes + '\n\n' + metaTxt) : metaTxt;
+  }
 
   var wb = ch.worldbook || ch.worldBook || ch.characterBook;
   var book = null;
@@ -1331,7 +1378,7 @@ function mapMissai(ch) {
       name: name,
       description: description,
       personality: personality,
-      scenario: String(ch.scenario || '').trim(),
+      scenario: scenarioText,
       first_mes: first,
       mes_example: mesExample,
       creator_notes: notes,
@@ -2069,16 +2116,13 @@ function recsHavingAvatar(av) {
 // 酒馆里删了卡：本地记录跟着删；站点记录解绑保留（能重新导入）
 function removeRecForAvatar(av) {
   if (!av) return;
+  if (UI.busy) { scheduleLibrarySync(1500); return; }
   var db = loadDB(), changed = false;
   Object.keys(db.items).forEach(function (k) {
     var r = db.items[k];
     if (!r || String(r.avatar || '') !== String(av)) return;
-    if (r.site === 'local') { delete db.items[k]; changed = true; return; }
-    var prev = (r.prevAvatars || []).slice();
-    prev.push(String(av));
-    r.prevAvatars = prev.slice(-5);
-    r.avatar = '';
-    r.lostAt = Date.now();
+    // 酒馆里这张卡已经没了：本地快照和站点记录都跟着删，保持一致
+    delete db.items[k];
     changed = true;
   });
   if (changed) { saveDB(); flushDB(); scheduleRender(); }
@@ -3016,35 +3060,48 @@ async function scanLibrary(onProgress) {
     merged++; touched++;
   });
 
-  // 2) 站点记录：卡还在就刷新快照；卡被删了就解绑（记录留着，记录页显示站点封面 + 「未绑定」）
+  // 2) 站点记录：卡还在就刷新快照；卡被删了就删掉这条记录（和原生列表保持一致）
   Object.keys(items).forEach(function (k) {
     var r = items[k];
     if (!r || r.site === 'local' || !r.avatar) return;
     var av = String(r.avatar);
     var c = nativeByAv[av];
-    if (!c) {
+    if (c) {
+      if (refreshRecSnapshot(r, c)) touched++;
+      if (r.lostAt) { delete r.lostAt; touched++; }
+      return;
+    }
+    // 卡被改名/重存过：按名字或指纹找回真卡，找到就把记录迁过去
+    var hit = matchRecChar(chars, r);
+    if (hit && hit.avatar) {
       var prev = (r.prevAvatars || []).slice();
       prev.push(av);
       r.prevAvatars = prev.slice(-5);
-      r.avatar = '';
-      r.lostAt = Date.now();
-      unbound++; touched++;
+      r.avatar = String(hit.avatar);
+      delete r.lostAt;
+      bound++; touched++;
+      refreshRecSnapshot(r, hit);
       return;
     }
-    if (refreshRecSnapshot(r, c)) touched++;
+    delete items[k];
+    removed++; touched++;
   });
 
-  // 3) 还有没绑上的记录（站点卡换过名/卡被改名）：用现成列表按指纹、卡名补绑一次
+  // 3) 还有没绑上的记录（老版本留下的空 avatar）：用现成列表按指纹、卡名补绑一次
   Object.keys(items).forEach(function (k) {
     var r = items[k];
     if (!r || r.avatar || r.site === 'local') return;
     var hit = matchRecChar(chars, r);
     if (hit && hit.avatar) {
       r.avatar = String(hit.avatar);
+      delete r.lostAt;
       if (!r.name && hit.avatar) r.name = String(hit.avatar);
       bound++; touched++;
       refreshRecSnapshot(r, hit);
+      return;
     }
+    // 之前标记过「卡已没了」又找不回来的，这次直接清掉
+    if (r.lostAt) { delete items[k]; removed++; touched++; }
   });
 
   // 4) 剩下没有对应记录的原生卡：登记成 local 记录（一张卡只会有一条）
@@ -3631,6 +3688,8 @@ function toggleDrawer(force) {
       }
     }
     if (UI.tab === 'recs') renderRecs();
+    // 每次打开面板都对一次账：酒馆里刚加的卡、刚删的卡都能马上反映（整库对账有 4 秒节流）
+    scheduleLibrarySync(900);
   } else {
     d.classList.remove('open');
     d.hidden = true;
@@ -5284,6 +5343,17 @@ function boot() {
   log('已加载 v' + VERSION + '，记录 ' + recCount() + ' 条');
   // 挂上酒馆的角色事件：删卡 / 改名 / 复制 / 编辑 / 列表刷新后，扩展记录跟着变
   if (!bindStEvents()) setTimeout(function () { bindStEvents(); }, 2600);
+  // 兜底：宿主没发事件（或事件名对不上）时，每 20 秒比对一次原生头像集合，变了就对账
+  var NATIVE_SIG = '';
+  setInterval(function () {
+    try {
+      var chN = charsFromCtx();
+      if (!chN.length) return;
+      var sig = chN.length + '#' + chN.map(function (c) { return String((c && c.avatar) || ''); }).join(',');
+      if (!NATIVE_SIG) { NATIVE_SIG = sig; return; }
+      if (sig !== NATIVE_SIG) { NATIVE_SIG = sig; scheduleLibrarySync(700); }
+    } catch (e) { /* ignore */ }
+  }, 20000);
   // 界面先用 localStorage 里的旧副本秒开，再异步切到 IndexedDB（有更新的数据会自动重渲染）
   initDB().then(function () {
     // 打开就顺手补一次：老记录里挂着空 avatar 的，直接用现成角色列表对回来
@@ -5303,6 +5373,9 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
+
+
 
 
 

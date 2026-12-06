@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.4.12';
+var VERSION = '1.4.13';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -732,16 +732,26 @@ var missai = {
     if (!r.ok) throw new Error('取详情失败：' + r.error);
     var j = r.data || {};
     if (j.code !== 0) throw new Error('详情接口 code=' + j.code + ' ' + (j.msg || ''));
-    var ch = (j.data && j.data.character) || null;
+    var box = (j.data && typeof j.data === 'object') ? j.data : {};
+    var ch = box.character || ((box.name || box.description) ? box : null);
     if (!ch) throw new Error('详情里没有角色数据');
     // 手机端 Tauri HTTP 偶尔只拿到列表级内容（description 极短）：换直连再取一次，取更完整的
     if (String(ch.description || '').length < 400) {
       try {
         var r2 = await getJson(this.detailUrl(item.id), this.headers(), 'direct');
-        var ch2 = (r2.ok && r2.data && r2.data.code === 0 && r2.data.data && r2.data.data.character) || null;
-        if (ch2 && String(ch2.description || '').length > String(ch.description || '').length) ch = ch2;
+        var box2 = (r2.ok && r2.data && r2.data.code === 0 && r2.data.data) || null;
+        var ch2 = (box2 && box2.character) || null;
+        if (ch2 && String(ch2.description || '').length > String(ch.description || '').length) {
+          ch = ch2; box = box2;
+        }
       } catch (e2) { /* 保持第一份 */ }
     }
+    // 世界书 / cgPrototype 是 character 的**同级字段**（原卡结构 {character, worldbook, cgPrototype}），
+    // 旧代码只取了 character，世界书整段丢在外面 → 导入后卡没有 character_book。
+    if (!Array.isArray(ch.worldbook)) {
+      ch.worldbook = Array.isArray(box.worldbook) ? box.worldbook : [];
+    }
+    if (ch.cgPrototype === undefined) ch.cgPrototype = box.cgPrototype || null;
     return ch;
   }
 };
@@ -997,14 +1007,14 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
-function htmlToText(v) {
+function htmlToText(v, keepIndent) {
   if (typeof v !== 'string' || !v) return '';
   var t = v.replace(SCRIPT_STYLE_RE, ' ').replace(COMMENT_RE, ' ');
   t = t.replace(BR_RE, '\n').replace(BLOCK_END_RE, '\n').replace(TAG_RE, '');
   t = unescapeEntities(t);
   t = t.replace(/\u00a0/g, ' ');
+  if (!keepIndent) t = t.replace(/[ \t]{2,}/g, ' ');
   t = t.replace(/[ \t]+\n/g, '\n');
-  t = t.replace(/[ \t]{2,}/g, ' ');
   t = t.replace(/\n{3,}/g, '\n\n');
   return t.trim();
 }
@@ -1182,6 +1192,15 @@ function buildBook(entries, name, source) {
 }
 
 // ------------------------------- 映射：蜜丝AI ------------------------------
+// 这一段的规则与 py-work/miss/missai_to_st.py 的 build_st_card() 逐条对齐：
+//   description          ← 整页 HTML 转纯文本（脚本/样式/注释丢掉）
+//   first_mes            ← firstMes > 展示页 HTML（带 <script> 才围栏）> 第一条备用开场白 > description 正文
+//   personality          ← personality，空则 promptData.aiIdentityStylePrompt
+//   scenario             ← 只取原卡的 scenario（不再拿 worldview 顶替）
+//   system_prompt        ← systemPrompt，空则 promptData.systemPrompt
+//   post_history_instructions ← postHistoryInstructions + breakArmorWord + writingStylePrompt + postPrompt
+//   creator_notes        ← creatorComment，空则 summary
+//   character_book       ← 原卡根上的 worldbook（character 的同级字段）
 function pdParts(ch) {
   var pd = ch && ch.promptData;
   if (!pd || typeof pd !== 'object') return { parts: {}, raw: null };
@@ -1203,19 +1222,6 @@ function pdParts(ch) {
   };
 }
 
-function tagListOf(tags) {
-  if (tags && typeof tags === 'object' && !Array.isArray(tags)) {
-    return Object.keys(tags).sort().map(function (k) { return tags[k]; })
-      .filter(function (v) { return typeof v === 'string' && v.trim(); })
-      .map(function (v) { return v.trim(); });
-  }
-  if (Array.isArray(tags)) {
-    return tags.filter(function (t) { return typeof t === 'string' && t.trim(); })
-      .map(function (t) { return t.trim(); });
-  }
-  return splitTagString(tags);
-}
-
 function appendMissing(desc, sections) {
   var d = String(desc || '');
   sections.forEach(function (pair) {
@@ -1228,43 +1234,111 @@ function appendMissing(desc, sections) {
   return d;
 }
 
-// 蜜丝展示页是按 <h2> 分块的（简介 / 在场的人 / 世界一角 / 你的档案 / 开场 / 怎么玩…），
-// 拆成若干块，后面好把「开场」当开场白、其余当设定，别让 description 和 first_mes 撞成同一段。
-function panelSections(html) {
-  var out = [];
-  if (!html) return out;
-  var re = /<h2[^>]*>([\s\S]*?)<\/h2>/gi;
-  var heads = [], m;
-  while ((m = re.exec(html))) heads.push({ title: htmlToText(m[1]).trim(), start: m.index, after: re.lastIndex });
-  for (var i = 0; i < heads.length; i++) {
-    var end = (i + 1 < heads.length) ? heads[i + 1].start : html.length;
-    var text = htmlToText(html.slice(heads[i].after, end)).trim();
-    out.push({ title: heads[i].title, text: text });
-  }
-  return out;
+function localStamp() {
+  var d = new Date();
+  function p(n) { return (n < 10 ? '0' : '') + n; }
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    + 'T' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
 
-// 没有「开场」标题的老模板：开场白写在 .opening-card__text 里
-function panelOpeningTexts(html) {
-  var out = [];
-  if (!html) return out;
-  var re = /class="[^"]*opening-card__text[^"]*"[^>]*>([\s\S]*?)<\/div>/gi;
-  var m;
-  while ((m = re.exec(html))) {
-    var t = htmlToText(m[1]).trim();
-    if (t) out.push(t);
+function missaiKeys(v) {
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    var keys = v.keywords;
+    if (Array.isArray(keys)) {
+      return keys.map(function (k) { return String(k === null || k === undefined ? '' : k).trim(); }).filter(Boolean);
+    }
+    return [];
   }
-  return out;
+  if (Array.isArray(v)) {
+    return v.map(function (k) { return String(k === null || k === undefined ? '' : k).trim(); }).filter(Boolean);
+  }
+  return [];
+}
+
+function missaiPosition(v) {
+  if (typeof v === 'boolean') return 'before_char';
+  if (typeof v === 'number') return Math.trunc(v) === 1 ? 'after_char' : 'before_char';
+  var s = String(v === null || v === undefined ? '' : v).trim().toLowerCase();
+  if (s.indexOf('after') >= 0 || s === '1' || s === 'post' || s === 'below') return 'after_char';
+  return 'before_char';
+}
+
+function missaiInt(v, def) {
+  var n = parseInt(v, 10);
+  return isNaN(n) ? def : n;
+}
+
+function missaiTags(tags) {
+  if (tags && typeof tags === 'object' && !Array.isArray(tags)) {
+    return Object.keys(tags).sort().map(function (k) { return tags[k]; })
+      .filter(function (v) { return typeof v === 'string' && v.trim(); })
+      .map(function (v) { return v.trim(); });
+  }
+  if (Array.isArray(tags)) {
+    return tags.filter(function (v) { return typeof v === 'string' && v.trim(); })
+      .map(function (v) { return v.trim(); });
+  }
+  return [];
+}
+
+// 蜜丝世界书 → character_book。字段名以 ST 的 convertCharacterBook() 为准：
+// keys / secondary_keys / insertion_order / position(before_char|after_char) / enabled / constant / selective，
+// 条目级 case_sensitive / selectiveLogic 只从 extensions 里读，所以两处都写。
+function buildMissaiBook(worldbook, name) {
+  var entries = [];
+  var dropped = 0;
+  (worldbook || []).forEach(function (e, i) {
+    if (!e || typeof e !== 'object') { dropped++; return; }
+    var content = typeof e.content === 'string' ? e.content : '';
+    if (content.indexOf('<') >= 0) content = htmlToText(content, true);
+    var keys = missaiKeys(e.keys);
+    var comment = String(e.comment || e.entryName || '').trim();
+    if (!keys.length && !comment) comment = '条目 ' + (i + 1);
+    var cs = !!e.caseSensitive;
+    var ext = { case_sensitive: cs };
+    if (typeof e.selectiveLogic === 'number' && !isNaN(e.selectiveLogic)) ext.selectiveLogic = Math.trunc(e.selectiveLogic);
+    if (e.entryID !== null && e.entryID !== undefined && e.entryID !== '') ext.missai_entry_id = e.entryID;
+    if (e.ID !== null && e.ID !== undefined && e.ID !== '') ext.missai_entry_row_id = e.ID;
+    if (e.useRegex !== null && e.useRegex !== undefined && e.useRegex !== '') ext.missai_use_regex = e.useRegex;
+    var entry = {
+      id: i,
+      keys: keys,
+      secondary_keys: missaiKeys(e.secondaryKeys),
+      comment: comment || (keys.length ? keys[0] : ('条目 ' + (i + 1))),
+      content: content,
+      constant: !!e.constant,
+      selective: !!e.selective,
+      insertion_order: missaiInt(e.insertionOrder, 100),
+      enabled: e.enabled !== false,
+      position: missaiPosition(e.position),
+      case_sensitive: cs,
+      extensions: ext
+    };
+    if (entry.content || entry.keys.length) entries.push(entry);
+    else dropped++;
+  });
+  if (!entries.length) return null;
+  var book = {
+    name: name + ' 世界书',
+    description: '由 missai 抓取数据转换',
+    entries: entries,
+    extensions: {}
+  };
+  if (dropped) book.extensions.missai_dropped_entries = dropped;
+  return book;
 }
 
 function mapMissai(ch) {
+  ch = ch || {};
   var rawDesc = String(ch.description || '');
   var kind = panelKind(rawDesc);
   var panelHtml = kind ? rawDesc : '';
-  var descText = htmlToText(rawDesc);
+  var descText = htmlToText(rawDesc, true);
   var summary = String(ch.summary || '').trim();
   var customCss = String(ch.customCSS || '').trim();
   var pd = pdParts(ch);
+  var name = String(ch.name || ch.characterName || '').trim() || '未命名';
+  var rawFirst = String(ch.firstMes || '').trim();
 
   if (!panelHtml && rawDesc.trim() && customCss) {
     panelHtml = '<div class="missai-plain" style="white-space: pre-wrap;">' + escapeHtml(rawDesc) + '</div>';
@@ -1279,95 +1353,116 @@ function mapMissai(ch) {
   }
   if (panelHtml) panelHtml = stDoctor(panelHtml, 8);
   if (panelHtml) panelHtml = injectInputShim(panelHtml);
+  // 带 <script> 的面板必须包 ```html 围栏，酒馆助手才会挂 iframe；静态面板不包。
+  var panelFenced = false;
+  if (panelHtml && shouldFencePanel(panelHtml)) {
+    panelHtml = frontendFence(panelHtml);
+    panelFenced = true;
+  }
 
-  var greetings = asArray(ch.alternateGreetings).map(function (g) { return String(g || '').trim(); }).filter(Boolean);
-  var rawFirst = String(ch.firstMes || '').trim();
-  // 蜜丝卡一律走「分块 → 纯文本」，不再把整页 HTML 塞进 description / first_mes
-  var keepPanel = false;
-  var secs = panelHtml ? panelSections(panelHtml) : [];
-  var openSec = null, keepSecs = [], metaSecs = [], profileSecs = [], worldSecs = [];
-  secs.forEach(function (s) {
-    if (!s.text) return;
-    if (!openSec && /开场|开场白|opening/i.test(s.title)) { openSec = s; return; }
-    if (/怎么玩|玩法|使用说明|说明|规则|注意事项/.test(s.title)) { metaSecs.push(s); return; }
-    if (/你的档案|人物档案|角色档案|档案|人设|persona|profile/i.test(s.title)) { profileSecs.push(s); return; }
-    if (/世界一角|世界观|世界设定|背景|世界观|设定/i.test(s.title)) { worldSecs.push(s); return; }
-    keepSecs.push(s);
-  });
-  var panelOpen = openSec ? [openSec.text] : (panelHtml ? panelOpeningTexts(panelHtml) : []);
+  var greetings = asArray(ch.alternateGreetings)
+    .map(function (g) { return String(g === null || g === undefined ? '' : g).trim(); })
+    .filter(Boolean);
+
+  // 开场白排布：唯一硬目标是 first_mes 不能空。
   var first = '';
   var source = '';
-  var alternate = greetings.slice();
-
+  var alternate = [];
   if (rawFirst) {
     first = rawFirst;
     source = 'firstMes';
-  } else if (panelHtml && keepPanel) {
+    alternate = (panelHtml ? [panelHtml] : []).concat(greetings);
+  } else if (panelHtml) {
     first = panelHtml;
     source = 'panel:' + kind;
-  } else if (panelOpen.length) {
-    // 展示页里本来就分了「开场」，用它当开场白；其余分块留给 description
-    first = panelOpen[0];
-    source = 'panel-opening';
-    alternate = greetings.concat(panelOpen.slice(1));
+    alternate = greetings.slice();
   } else if (greetings.length) {
     first = greetings[0];
     source = 'alternateGreetings[0]';
     alternate = greetings.slice(1);
   }
+  var descTrimmed = false;
   if (!first) {
-    // 原卡没有开场白：用明确标注的占位，绝不拿 description 顶替（否则两栏永远一模一样）
-    var ph = '（本卡在原文件中没有提供开场白，这里是自动生成的占位内容，可在角色卡的「开场白」里替换。）';
-    if (summary) ph += '\n\n【设定摘要】' + summary.slice(0, 300);
-    first = ph;
-    source = 'placeholder';
-  }
-  if (panelHtml && keepPanel && source !== 'panel:' + kind) {
-    // 面板没被当作开场白时也保留下来，放进 swipe 第一位
-    if (alternate.indexOf(panelHtml) < 0) alternate = [panelHtml].concat(alternate);
-  }
-  if (!keepPanel) {
-    // 展示页已经进了 description，别再塞进 swipe 里重复一遍
-    alternate = alternate.filter(function (g) { return g !== panelHtml && g !== rawDesc; });
+    var fallback = descText || summary;
+    if (fallback) {
+      first = fallback;
+      source = 'description-text';
+    }
   }
 
-  var description;
-  if (keepPanel) description = rawDesc || summary;
-  else if (openSec && keepSecs.length) description = keepSecs.map(function (s) { return s.text; }).join('\n\n');
-  else description = keepSecs.length ? keepSecs.map(function (s) { return s.text; }).join('\n\n') : (descText || summary);
-  if (!keepPanel && !openSec && description === first) description = descText || summary;
-  if (!keepPanel) {
-    if (hasMarkup(description)) description = htmlToText(description);
-    description = String(description || '').replace(/^```[a-zA-Z0-9_-]*\s*$/gm, '').replace(/```/g, '').trim();
+  var description = descText || summary;
+  if (source.indexOf('description-text') === 0) {
+    var trimmed = trimDescWhenGreetingIsDesc(description, 300);
+    if (trimmed !== description) {
+      description = trimmed;
+      descTrimmed = true;
+    }
   }
-  var scenarioText = String(ch.scenario || '').trim() || worldSecs.map(function (s) { return s.text; }).join('\n\n') || String(pd.parts.world || '');
+  var worldView = pd.parts.world;
+  if (worldView && description.indexOf(worldView) < 0) {
+    description = description ? (description + '\n\n' + worldView) : worldView;
+  }
 
-  var personality = String(ch.personality || '').trim() || profileSecs.map(function (s) { return s.text; }).join('\n\n') || String(pd.parts.identity || '');
-  var systemPrompt = String(ch.systemPrompt || '').trim() || pd.parts.system;
+  var personality = String(ch.personality || '').trim() || String(pd.parts.identity || '').trim();
+  var systemPrompt = String(ch.systemPrompt || '').trim() || String(pd.parts.system || '').trim();
   var postHistory = [
     String(ch.postHistoryInstructions || '').trim(),
     pd.parts.breakArmor, pd.parts.style, pd.parts.post
   ].filter(Boolean).join('\n\n');
 
   var mesExample = String(ch.mesExample || '');
-  if (mesExample.indexOf('<') >= 0) mesExample = htmlToText(mesExample);
+  if (mesExample.indexOf('<') >= 0) mesExample = htmlToText(mesExample, true);
 
-  var name = String(ch.name || ch.characterName || '').trim() || '未命名';
-  var tags = uniqTags(tagListOf(ch.tags), 12);
-  // 详情接口里 creator 常常是数字 ID，别把 ID 当作者名；作者名从列表项补
-  var creator = String(ch.authorName || (typeof ch.creator === 'string' ? ch.creator : '') || '').trim();
+  var tags = missaiTags(ch.tags);
+  var creator = String(ch.authorName || '').trim();
   var notes = String(ch.creatorComment || '').trim() || summary;
-  if (metaSecs.length) {
-    // 「怎么玩 / 使用说明」这类说明放备注，不占 description 的 token
-    var metaTxt = metaSecs.map(function (s) { return '【' + s.title + '】\n' + s.text; }).join('\n\n');
-    notes = notes ? (notes + '\n\n' + metaTxt) : metaTxt;
+
+  var wb = Array.isArray(ch.worldbook) ? ch.worldbook : [];
+  var book = cfg.withBook ? buildMissaiBook(wb, name) : null;
+  var cg = (ch.cgPrototype && typeof ch.cgPrototype === 'object') ? ch.cgPrototype : null;
+  var cid = ch.characterID || ch.characterId || '';
+  var mhost = String(cfg.missaiHost || '').replace(/^https?:\/\//, '');
+  var sourceExt = (ch.extensions && typeof ch.extensions === 'object') ? ch.extensions : {};
+
+  var ext = {
+    missai: {
+      characterID: cid,
+      url: cid ? ('https://' + mhost + '/profile?id=' + cid) : '',
+      avatarURL: ch.avatarURL || '',
+      authorName: creator,
+      authorID: ch.authorID || 0,
+      genderOrientation: ch.genderOrientation || '',
+      viewCount: (ch.viewCount === undefined ? null : ch.viewCount),
+      publishedAt: ch.publishedAt || '',
+      updatedAt: ch.updatedAt || '',
+      hasPanel: !!panelHtml,
+      panelKind: kind,
+      panelChars: panelHtml ? panelHtml.length : 0,
+      descriptionIsHtml: isHtmlDocument(rawDesc),
+      firstMesSource: source,
+      panelFenced: panelFenced,
+      greetingDescTrimmed: descTrimmed,
+      formatVersion: 7,
+      worldBookEntries: wb.length,
+      convertedAt: localStamp(),
+      converter: 'card-harbor',
+      sourceFile: ''
+    }
+  };
+  if (book && book.extensions && book.extensions.missai_dropped_entries) {
+    ext.missai.worldBookDroppedEntries = book.extensions.missai_dropped_entries;
   }
-
-  var wb = ch.worldbook || ch.worldBook || ch.characterBook;
-  var book = null;
-  if (cfg.withBook && Array.isArray(wb) && wb.length) book = buildBook(wb, name, '蜜丝AI');
-
-  var ext = {};
+  if (pd.raw) {
+    ext.missai.promptDataKeys = Object.keys(pd.raw).sort();
+    ext.missai.promptData = pd.raw;
+  }
+  ['orientation', 'type', 'personality', 'source'].forEach(function (key) {
+    if (sourceExt[key] !== null && sourceExt[key] !== undefined && sourceExt[key] !== '') {
+      ext.missai_source = ext.missai_source || {};
+      ext.missai_source[key] = sourceExt[key];
+    }
+  });
+  if (cg && Object.keys(cg).length) ext.missai.cgPrototypeKeys = Object.keys(cg).slice(0, 20);
 
   var card = {
     spec: 'chara_card_v2',
@@ -1376,7 +1471,7 @@ function mapMissai(ch) {
       name: name,
       description: description,
       personality: personality,
-      scenario: scenarioText,
+      scenario: String(ch.scenario || ''),
       first_mes: first,
       mes_example: mesExample,
       creator_notes: notes,
@@ -1386,11 +1481,21 @@ function mapMissai(ch) {
       character_book: book || undefined,
       tags: tags,
       creator: creator,
-      character_version: String(ch.characterVersion || ch.version || '1'),
+      character_version: String(ch.version || '1'),
       extensions: ext
     }
   };
   if (!book) delete card.data.character_book;
+
+  // 与原脚本一致：所有可能被渲染成 HTML 的字段都过一遍体检（去控制符、vh→px、复制 shim），幂等
+  ['description', 'first_mes', 'mes_example', 'creator_notes', 'system_prompt',
+   'post_history_instructions', 'scenario'].forEach(function (k) {
+    var v = card.data[k];
+    if (typeof v === 'string' && v) card.data[k] = injectInputShim(stDoctor(v, 8));
+  });
+  card.data.alternate_greetings = (card.data.alternate_greetings || []).map(function (g) {
+    return typeof g === 'string' && g ? injectInputShim(stDoctor(g, 8)) : g;
+  });
 
   return {
     card: card,
@@ -1398,9 +1503,10 @@ function mapMissai(ch) {
       name: name,
       author: creator,
       tags: tags,
-      rev: String(ch.UpdatedAt || ch.updatedAt || ch.checksum || ''),
+      rev: String(ch.updatedAt || ch.UpdatedAt || ''),
       level: 'public',
-      panelFenced: false,
+      panelFenced: panelFenced,
+      panelFenceDone: true,
       firstMesSource: source,
       hasBook: !!book,
       avatarUrl: ch.avatarURL || '',
@@ -1655,6 +1761,8 @@ function mapChub(node) {
 // 面板要不要包围栏（带 <script> 的才包，动态注入到 description 之外不影响）
 function applyPanelFence(card, meta) {
   if (!card || !card.data) return card;
+  // 蜜丝卡在 mapMissai 里已经按原脚本口径围栏（只包带 <script> 的面板），这里不再二次处理
+  if (meta && meta.panelFenceDone) return card;
   function fenceText(t) {
     if (typeof t !== 'string' || !t.trim()) return t;
     if (!shouldFencePanel(t)) return t;

@@ -1,9 +1,22 @@
 # 角色卡仓库 · Card Harbor
 
+## 1.4.13
+
+- 蜜丝卡字段落位重新对齐 `py-work/miss/missai_to_st.py` 的 `build_st_card()`，以 `dsh-archive` 里已导入的存档卡逐字段核对过：
+  - `description` ← 整页正文转纯文本（不再按 `<h2>` 切段，也不再只留 300/400 字）
+  - `first_mes` ← `firstMes` → 展示页 HTML（带 `<script>` 才包 ` ```html ` 围栏）→ `alternateGreetings[0]` → 正文；空开场白占位不再使用
+  - `scenario` ← 只取原卡 `scenario`（`promptData.worldViewPrompt` 改为追加到 `description` 末尾）
+  - `creator_notes` ← 只取 `creatorComment` / `summary`（不再拼【世界书】【怎么玩】等段）
+  - `personality` / `system_prompt` / `post_history_instructions` ← 原卡字段，空则用 `promptData` 的 `aiIdentityStylePrompt` / `systemPrompt` / `breakArmorWord+writingStylePrompt+postPrompt`
+  - `character_book` ← 详情接口 `data.worldbook`（它和 `data.character` 同级，1.4.12 只取了 character，世界书整段丢掉）
+  - `extensions.missai` 补回 `characterID/url/avatarURL/hasPanel/panelKind/panelChars/firstMesSource/panelFenced/worldBookEntries/formatVersion/promptData…`，原卡 `extensions` 的 `orientation/type/personality/source` 落到 `extensions.missai_source`
+- 所有可能被渲染成 HTML 的字段统一过一遍体检（控制字符、`vh→px`、复制 shim），与脚本一致且幂等。
+- 版本号带 `mapVer`：1.4.12 映射过的记录重新导入一次就会按本版规则重写。
+
 ## 1.4.12
 
 - 蜜丝卡一律按展示页 `<h2>` 分块转纯文本，删掉「保留展示页」开关：description 里不再出现 HTML、`<style>`、代码围栏或整页代码。
-- 卡片字段严格按酒馆 V2 角色卡：name / description / personality / scenario / first_mes / mes_example / creator_notes / system_prompt / post_history_instructions / alternate_greetings / character_book / tags / creator / character_version / extensions；没有世界书时不再写入 `character_book: null`；蜜丝卡的 extensions 保持为空，不再塞 promptData 或站点元数据。
+- 卡片字段严格按酒馆 V2 角色卡：name / description / personality / scenario / first_mes / mes_example / creator_notes / system_prompt / post_history_instructions / alternate_greetings / character_book / tags / creator / character_version / extensions；没有世界书时不再写入 `character_book: null`；蜜丝卡的 extensions 保持为空，不再塞 promptData 或站点元数据。（extensions 这一条已被 1.4.13 覆盖：来源信息重新写回，方便从卡里还原）
 - 编辑弹层去掉插入深度提示词三个字段，只保留酒馆原生字段 + 仓库备注；保存时不会清掉卡里已有的 extensions。
 - 手机端详情偏短（description < 400 字）或返回不是 JSON 时，自动换直连再取一次，取更长的一份，避免手机抓到的内容比电脑少。
 - 记录里写入映射版本 `mapVer`：老版本映射过的卡，即使站点没更新，重新导入一次也会按新规则重写字段，不再因为「内容未变化」被跳过。
@@ -234,19 +247,20 @@ token 失效时接口返回 `code:102`，扩展会自动降级到匿名接口，
 
 ### 蜜丝AI
 
-站点的 `description` 是**整页 HTML**（当展示页用），直接塞进 `description` 会浪费大量 token，所以：
+站点的 `description` 是**整页 HTML**（当展示页用）。现在的落位与 `missai_to_st.py` 的 `build_st_card()` 完全一致：
 
-- `description` ← HTML 转纯文本（脚本/样式/注释整段丢弃）
-- `first_mes` 优先级：`firstMes` → 展示页（可选）→ `alternateGreetings[0]` → **description 正文**
-  （实测这批卡的开场白就写在正文里，不回落就会出现"该聊天没有开场白"）
-- 开场白取自正文时，`description` 只留前 300 字 + 「完整设定见开场白」，避免同一段内容每轮送两遍（可关）
-- `personality` ← `personality`，空则用 `promptData.aiIdentityStylePrompt`
-- `system_prompt` ← `systemPrompt`，空则用 `promptData.systemPrompt`
-- `post_history_instructions` ← `postHistoryInstructions` + `promptData` 的 `breakArmorWord` / `writingStylePrompt` / `postPrompt`
-- `promptData.worldViewPrompt` 追加到 `description` 末尾，原文另存 `extensions.missai.promptData`
-- 带 `<script>` 的展示页（选了"保留展示页"时）会包成 ` ```html ` 围栏——酒馆助手只对 `<pre>` 里的内容挂 iframe，
+- `description` ← 整页 HTML 转纯文本（脚本/样式/注释整段丢弃，`promptData.worldViewPrompt` 追加到末尾）
+- `first_mes` 优先级：`firstMes` → 展示页 HTML → `alternateGreetings[0]` → **description 正文**
+  （开场白取自正文时，`description` 只留前 300 字 + 「完整设定见开场白」，避免同一段内容每轮送两遍）
+- 带 `<script>` 的展示页会包成 ` ```html ` 围栏——酒馆助手只对 `<pre>` 里的内容挂 iframe，
   不包围栏就是"能看不能点"；围栏里还会顺手做三件事：视口单位 `vh` 换算成 `px`（否则 iframe 会滚雪球撑高）、
   去控制字符、注入"复制 → 酒馆输入框"的 shim
+- `personality` ← `personality`，空则用 `promptData.aiIdentityStylePrompt`
+- `scenario` ← 只取原卡 `scenario`（不再拿 `worldViewPrompt` 顶位）
+- `system_prompt` ← `systemPrompt`，空则用 `promptData.systemPrompt`
+- `post_history_instructions` ← `postHistoryInstructions` + `promptData` 的 `breakArmorWord` / `writingStylePrompt` / `postPrompt`
+- `creator_notes` ← `creatorComment`，空则 `summary`
+- `worldbook`（与 `character` 同级的根字段）→ `character_book`；条目字段用 ST 的 `convertCharacterBook()` 口径
 
 ### SoulAI
 

@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.4.11';
+var VERSION = '1.4.12';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -496,7 +496,8 @@ async function request(url, opt) {
   opt = opt || {};
   var allowRelay = (opt.method || 'GET') === 'GET';
   var order = [];
-  if (cfg.transport === 'tauri') order = ['tauri'];
+  if (opt.transport) order = [opt.transport];
+  else if (cfg.transport === 'tauri') order = ['tauri'];
   else if (cfg.transport === 'direct') order = ['direct'];
   else if (cfg.transport === 'relay') order = allowRelay ? ['relay'] : ['direct'];
   else order = allowRelay ? ['tauri', 'direct', 'relay'] : ['tauri', 'direct'];
@@ -531,10 +532,16 @@ async function request(url, opt) {
   return { ok: false, error: errors.join(' / '), transport: order[order.length - 1] };
 }
 
-async function getJson(url, headers) {
-  var r = await request(url, { method: 'GET', headers: headers, want: 'text' });
+async function getJson(url, headers, transport) {
+  var r = await request(url, { method: 'GET', headers: headers, want: 'text', transport: transport });
   if (!r.ok) return { ok: false, error: r.error || ('HTTP ' + r.status) };
-  if (!r.json) return { ok: false, error: '返回的不是 JSON' };
+  if (!r.json) {
+    if (!transport) {
+      var r2 = await request(url, { method: 'GET', headers: headers, want: 'text', transport: 'direct' });
+      if (r2.ok && r2.json) return { ok: true, data: r2.json, transport: r2.transport };
+    }
+    return { ok: false, error: '返回的不是 JSON' };
+  }
   return { ok: true, data: r.json, transport: r.transport };
 }
 
@@ -546,7 +553,13 @@ async function postJson(url, obj, headers) {
     want: 'text'
   });
   if (!r.ok) return { ok: false, error: r.error || ('HTTP ' + r.status) };
-  if (!r.json) return { ok: false, error: '返回的不是 JSON' };
+  if (!r.json) {
+    if (!transport) {
+      var r2 = await request(url, { method: 'GET', headers: headers, want: 'text', transport: 'direct' });
+      if (r2.ok && r2.json) return { ok: true, data: r2.json, transport: r2.transport };
+    }
+    return { ok: false, error: '返回的不是 JSON' };
+  }
   return { ok: true, data: r.json, transport: r.transport };
 }
 
@@ -721,6 +734,14 @@ var missai = {
     if (j.code !== 0) throw new Error('详情接口 code=' + j.code + ' ' + (j.msg || ''));
     var ch = (j.data && j.data.character) || null;
     if (!ch) throw new Error('详情里没有角色数据');
+    // 手机端 Tauri HTTP 偶尔只拿到列表级内容（description 极短）：换直连再取一次，取更完整的
+    if (String(ch.description || '').length < 400) {
+      try {
+        var r2 = await getJson(this.detailUrl(item.id), this.headers(), 'direct');
+        var ch2 = (r2.ok && r2.data && r2.data.code === 0 && r2.data.data && r2.data.data.character) || null;
+        if (ch2 && String(ch2.description || '').length > String(ch.description || '').length) ch = ch2;
+      } catch (e2) { /* 保持第一份 */ }
+    }
     return ch;
   }
 };
@@ -1261,6 +1282,8 @@ function mapMissai(ch) {
 
   var greetings = asArray(ch.alternateGreetings).map(function (g) { return String(g || '').trim(); }).filter(Boolean);
   var rawFirst = String(ch.firstMes || '').trim();
+  // 蜜丝卡一律走「分块 → 纯文本」，不再把整页 HTML 塞进 description / first_mes
+  var keepPanel = false;
   var secs = panelHtml ? panelSections(panelHtml) : [];
   var openSec = null, keepSecs = [], metaSecs = [], profileSecs = [], worldSecs = [];
   secs.forEach(function (s) {
@@ -1279,7 +1302,7 @@ function mapMissai(ch) {
   if (rawFirst) {
     first = rawFirst;
     source = 'firstMes';
-  } else if (panelHtml && cfg.keepPanel) {
+  } else if (panelHtml && keepPanel) {
     first = panelHtml;
     source = 'panel:' + kind;
   } else if (panelOpen.length) {
@@ -1299,23 +1322,27 @@ function mapMissai(ch) {
     first = ph;
     source = 'placeholder';
   }
-  if (panelHtml && cfg.keepPanel && source !== 'panel:' + kind) {
+  if (panelHtml && keepPanel && source !== 'panel:' + kind) {
     // 面板没被当作开场白时也保留下来，放进 swipe 第一位
     if (alternate.indexOf(panelHtml) < 0) alternate = [panelHtml].concat(alternate);
   }
-  if (!cfg.keepPanel) {
+  if (!keepPanel) {
     // 展示页已经进了 description，别再塞进 swipe 里重复一遍
     alternate = alternate.filter(function (g) { return g !== panelHtml && g !== rawDesc; });
   }
 
   var description;
-  if (cfg.keepPanel) description = rawDesc || summary;
+  if (keepPanel) description = rawDesc || summary;
   else if (openSec && keepSecs.length) description = keepSecs.map(function (s) { return s.text; }).join('\n\n');
   else description = keepSecs.length ? keepSecs.map(function (s) { return s.text; }).join('\n\n') : (descText || summary);
-  if (!cfg.keepPanel && !openSec && description === first) description = descText || summary;
-  var scenarioText = String(ch.scenario || '').trim() || worldSecs.map(function (s) { return s.text; }).join('\n\n') || pd.parts.world;
+  if (!keepPanel && !openSec && description === first) description = descText || summary;
+  if (!keepPanel) {
+    if (hasMarkup(description)) description = htmlToText(description);
+    description = String(description || '').replace(/^```[a-zA-Z0-9_-]*\s*$/gm, '').replace(/```/g, '').trim();
+  }
+  var scenarioText = String(ch.scenario || '').trim() || worldSecs.map(function (s) { return s.text; }).join('\n\n') || String(pd.parts.world || '');
 
-  var personality = String(ch.personality || '').trim() || profileSecs.map(function (s) { return s.text; }).join('\n\n') || pd.parts.identity;
+  var personality = String(ch.personality || '').trim() || profileSecs.map(function (s) { return s.text; }).join('\n\n') || String(pd.parts.identity || '');
   var systemPrompt = String(ch.systemPrompt || '').trim() || pd.parts.system;
   var postHistory = [
     String(ch.postHistoryInstructions || '').trim(),
@@ -1351,28 +1378,10 @@ function mapMissai(ch) {
       publishedAt: ch.publishedAt || '',
       updatedAt: ch.UpdatedAt || ch.updatedAt || '',
       checksum: ch.checksum || '',
-      hasPanel: !!panelHtml,
-      panelKind: kind,
-      panelChars: panelHtml ? panelHtml.length : 0,
-      descriptionIsHtml: isHtmlDocument(rawDesc),
       firstMesSource: source,
-      panelFenced: false,
-      greetingDescTrimmed: source === 'description-text' && !cfg.keepPanel && cfg.trimDesc !== false,
       convertedBy: 'card-harbor ' + VERSION
     }
   };
-  if (pd.raw) {
-    ext.missai.promptDataKeys = Object.keys(pd.raw).sort();
-    ext.missai.promptData = pd.raw;
-  }
-  var srcExt = ch.extensions && typeof ch.extensions === 'object' ? ch.extensions : {};
-  ['orientation', 'type', 'personality', 'source'].forEach(function (k) {
-    if (srcExt[k] !== undefined && srcExt[k] !== null && srcExt[k] !== '' &&
-        !(Array.isArray(srcExt[k]) && !srcExt[k].length)) {
-      if (!ext.missai_source) ext.missai_source = {};
-      ext.missai_source[k] = srcExt[k];
-    }
-  });
 
   var card = {
     spec: 'chara_card_v2',
@@ -1388,13 +1397,14 @@ function mapMissai(ch) {
       system_prompt: systemPrompt,
       post_history_instructions: postHistory,
       alternate_greetings: alternate,
-      character_book: book,
+      character_book: book || undefined,
       tags: tags,
       creator: creator,
       character_version: String(ch.characterVersion || ch.version || '1'),
       extensions: ext
     }
   };
+  if (!book) delete card.data.character_book;
 
   return {
     card: card,
@@ -1519,13 +1529,14 @@ function mapSoulai(d, level) {
       system_prompt: String(d.aiOtherInstructions || '').trim(),
       post_history_instructions: String(d.aiNote || '').trim(),
       alternate_greetings: alts,
-      character_book: book,
+      character_book: book || undefined,
       tags: tags,
       creator: creator,
       character_version: '1',
       extensions: ext
     }
   };
+  if (!book) delete card.data.character_book;
 
   return {
     card: card,
@@ -1630,13 +1641,14 @@ function mapChub(node) {
       system_prompt: String(def.system_prompt || '').trim(),
       post_history_instructions: String(def.post_history_instructions || '').trim(),
       alternate_greetings: alts,
-      character_book: book,
+      character_book: book || undefined,
       tags: tags,
       creator: creator,
       character_version: '1',
       extensions: ext
     }
   };
+  if (!book) delete card.data.character_book;
 
   return {
     card: card,
@@ -2860,7 +2872,8 @@ function recFromMapped(item, mapped, avatar, extra) {
     tags: (d.tags || []).slice(0, 8).map(function (t) { return String(t); }),
     desc: clip(String(d.description || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160),
     at: Date.now(),
-    updatedAt: Date.now()
+    updatedAt: Date.now(),
+    mapVer: VERSION
   };
   if (extra) Object.keys(extra).forEach(function (k) { rec[k] = extra[k]; });
   return rec;
@@ -2898,13 +2911,14 @@ async function importOne(item, opts) {
   }
 
   try {
-    if (dup.kind === 'same') {
+    if (dup.kind === 'same' && (!dup.rec || dup.rec.mapVer === VERSION)) {
       var avSame = await bindAvatarFor(card, (dup.rec && dup.rec.avatar) || '');
       putRecMerged(recFromMapped(item, mapped, avSame));
       out.ok = true; out.status = 'skip'; out.msg = '内容未变化，已跳过';
       out.avatar = avSame || null;
       return out;
     }
+    if (dup.kind === 'same') dup.kind = 'update'; // 旧映射版本：即使站点没改也重写一遍字段
 
     if (dup.kind === 'update') {
       var blobU = await avatar();
@@ -3432,7 +3446,6 @@ var BROWSE_HTML = [
   '      <div class="ch-field"><label>中继前缀（蜜丝AI 直连被 CORS 挡时用）</label><input id="ch-c-relayPrefix" placeholder="https://你的反代/?url=" /></div>',
   '      <div class="ch-field ch-field-inline"><label>导入不再二次确认（点了就导）</label><input type="checkbox" id="ch-c-skipConfirm" /></div>',
   '      <div class="ch-field ch-field-inline"><label>列表封面走小图代理（省流量、手机更顺）</label><input type="checkbox" id="ch-c-thumbProxy" /></div>',
-  '      <div class="ch-field ch-field-inline"><label>保留蜜丝展示页作为开场白</label><input type="checkbox" id="ch-c-keepPanel" /></div>',
   '      <div class="ch-field ch-field-inline"><label>开场白取自正文时精简 description（省 token）</label><input type="checkbox" id="ch-c-trimDesc" /></div>',
   '      <div class="ch-field ch-field-inline"><label>导入角色书（世界书）</label><input type="checkbox" id="ch-c-withBook" /></div>',
   '      <div class="ch-field"><label>检测到更新时</label><select id="ch-c-updateMode">',
@@ -4649,9 +4662,6 @@ async function editRecDialog(rec) {
     { k: 'system_prompt', label: '系统提示词', v: d ? (d.system_prompt || '') : '', rows: 3 },
     { k: 'post_history_instructions', label: '历史后指令', v: d ? (d.post_history_instructions || '') : '', rows: 3 },
     { k: 'alternate_greetings', label: '备用开场白（一行一条）', v: d ? (d.alternate_greetings || []).join('\n') : '', rows: 4 },
-    { k: 'depth_prompt_prompt', label: '插入深度提示词', v: dp.prompt || '', rows: 2 },
-    { k: 'depth_prompt_depth', label: '插入深度（数字）', v: (dp.depth === undefined || dp.depth === null) ? '' : String(dp.depth), rows: 0, type: 'number' },
-    { k: 'depth_prompt_role', label: '插入角色（system / user / assistant）', v: dp.role || '', rows: 0 },
     { k: 'note', label: '仓库备注（只存记录里，不写进卡）', v: rec.note || '', rows: 2 }
   ];
 
@@ -4729,15 +4739,8 @@ async function saveRecEdit(rec, ch, vals) {
     base.post_history_instructions = String(vals.post_history_instructions || '');
     base.alternate_greetings = alts;
 
-    var exts = Object.assign({}, (base.extensions && typeof base.extensions === 'object') ? base.extensions : {});
-    var dp = Object.assign({}, exts.depth_prompt || {});
-    dp.prompt = String(vals.depth_prompt_prompt || '');
-    var depthRaw = String(vals.depth_prompt_depth || '').trim();
-    if (depthRaw === '') delete dp.depth; else dp.depth = Number(depthRaw);
-    dp.role = String(vals.depth_prompt_role || '').trim();
-    if (!dp.prompt && depthRaw === '' && !dp.role) delete exts.depth_prompt;
-    else exts.depth_prompt = dp;
-    base.extensions = exts;
+    // 插入深度提示词不在弹层编辑；保存时原值原样保留，不清空
+    base.extensions = Object.assign({}, (base.extensions && typeof base.extensions === 'object') ? base.extensions : {});
 
     var card = { name: name, avatar: ch.avatar, data: base };
     await editCharacter(card, null, ch.avatar, ch);
@@ -5167,7 +5170,6 @@ function fillSettings() {
   set('ch-c-relayPrefix', cfg.relayPrefix);
   setChk('ch-c-skipConfirm', cfg.skipConfirm !== false);
   setChk('ch-c-thumbProxy', cfg.thumbProxy !== false);
-  setChk('ch-c-keepPanel', cfg.keepPanel);
   setChk('ch-c-trimDesc', cfg.trimDesc !== false);
   setChk('ch-c-withBook', cfg.withBook);
   set('ch-c-updateMode', cfg.updateMode);
@@ -5195,7 +5197,6 @@ function doSaveSettings() {
   cfg.relayPrefix = String(val('ch-c-relayPrefix') || '').trim();
   cfg.skipConfirm = chk('ch-c-skipConfirm');
   cfg.thumbProxy = chk('ch-c-thumbProxy');
-  cfg.keepPanel = chk('ch-c-keepPanel');
   cfg.trimDesc = chk('ch-c-trimDesc');
   cfg.withBook = chk('ch-c-withBook');
   cfg.updateMode = val('ch-c-updateMode') || 'inplace';
@@ -5368,6 +5369,10 @@ function boot() {
   setTimeout(function () { resumeJob().catch(function () {}); }, 3600);
 }
 
+if (window.__CARD_HARBOR_TEST__) {
+  window.__cardHarborTest = { mapMissai: mapMissai, mapChub: mapChub, initCfg: function () { if (!cfg) cfg = Object.assign({}, DEFAULTS); } };
+}
+
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', boot);
 } else {
@@ -5376,6 +5381,22 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

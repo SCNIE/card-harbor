@@ -1,5 +1,13 @@
 # 角色卡仓库 · Card Harbor
 
+## 1.4.12
+
+- 蜜丝卡一律按展示页 `<h2>` 分块转纯文本，删掉「保留展示页」开关：description 里不再出现 HTML、`<style>`、代码围栏或整页代码。
+- 卡片字段严格按酒馆 V2 角色卡：name / description / personality / scenario / first_mes / mes_example / creator_notes / system_prompt / post_history_instructions / alternate_greetings / character_book / tags / creator / character_version / extensions；没有世界书时不再写入 `character_book: null`，也不再把整份 promptData 塞进 extensions。
+- 编辑弹层去掉插入深度提示词三个字段，只保留酒馆原生字段 + 仓库备注；保存时不会清掉卡里已有的 extensions。
+- 手机端详情偏短（description < 400 字）或返回不是 JSON 时，自动换直连再取一次，取更长的一份，避免手机抓到的内容比电脑少。
+- 记录里写入映射版本 `mapVer`：老版本映射过的卡，即使站点没更新，重新导入一次也会按新规则重写字段，不再因为「内容未变化」被跳过。
+
 ## 1.4.11
 
 - 彻底断掉「描述 = 开场白」：原卡没有开场白时不再拿 description 顶替，而是写入明确标注的占位（附摘要前 300 字），两栏不可能再相同。
@@ -275,6 +283,7 @@ token 失效时接口返回 `code:102`，扩展会自动降级到匿名接口，
 
 字段映射规则基本照搬 `missai_to_st.py` 的 `build_st_card()` 和 `soulai_hall_crawler.py` 的 `card_fields()`，
 包括那几条踩过坑的判断（`<head>` 必须带尖括号、`position` 只认 `before_char`、开场白不能为空）。
+
 
 
 

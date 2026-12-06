@@ -1,5 +1,11 @@
 # 角色卡仓库 · Card Harbor
 
+## 1.4.11
+
+- 彻底断掉「描述 = 开场白」：原卡没有开场白时不再拿 description 顶替，而是写入明确标注的占位（附摘要前 300 字），两栏不可能再相同。
+- 按电脑端 Card Importer（TauriTavern 插件）的字段位置重排蜜丝卡：`description` 只留简介/在场的人等设定正文，`personality` 取「你的档案」，`scenario` 取「世界一角/世界设定」，`creator_notes` 取「怎么玩/规则」，`first_mes` 取「开场」分块或占位。
+- 展示页里的多个「开场」卡片仍只取第一段进 first_mes，其余暂不塞 swipe，避免和描述重复。
+
 ## 1.4.10
 
 - 修「角色描述和开场白内容一样」：蜜丝AI 详情接口里大部分卡的 `firstMes` 是空的，description 是整块展示页 HTML。现在按展示页的 `<h2>` 分块取：有「开场 / 开场白」分块就用它当开场白，其余分块（简介、在场的人、世界一角、你的档案……）拼成 description；「怎么玩 / 使用说明」挪进 creator_notes，不再混进描述。
@@ -269,6 +275,7 @@ token 失效时接口返回 `code:102`，扩展会自动降级到匿名接口，
 
 字段映射规则基本照搬 `missai_to_st.py` 的 `build_st_card()` 和 `soulai_hall_crawler.py` 的 `card_fields()`，
 包括那几条踩过坑的判断（`<head>` 必须带尖括号、`position` 只认 `before_char`、开场白不能为空）。
+
 
 
 

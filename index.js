@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.4.10';
+var VERSION = '1.4.11';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -1262,11 +1262,13 @@ function mapMissai(ch) {
   var greetings = asArray(ch.alternateGreetings).map(function (g) { return String(g || '').trim(); }).filter(Boolean);
   var rawFirst = String(ch.firstMes || '').trim();
   var secs = panelHtml ? panelSections(panelHtml) : [];
-  var openSec = null, keepSecs = [], metaSecs = [];
+  var openSec = null, keepSecs = [], metaSecs = [], profileSecs = [], worldSecs = [];
   secs.forEach(function (s) {
     if (!s.text) return;
     if (!openSec && /开场|开场白|opening/i.test(s.title)) { openSec = s; return; }
-    if (/怎么玩|玩法|使用说明|说明/.test(s.title)) { metaSecs.push(s); return; }
+    if (/怎么玩|玩法|使用说明|说明|规则|注意事项/.test(s.title)) { metaSecs.push(s); return; }
+    if (/你的档案|人物档案|角色档案|档案|人设|persona|profile/i.test(s.title)) { profileSecs.push(s); return; }
+    if (/世界一角|世界观|世界设定|背景|世界观|设定/i.test(s.title)) { worldSecs.push(s); return; }
     keepSecs.push(s);
   });
   var panelOpen = openSec ? [openSec.text] : (panelHtml ? panelOpeningTexts(panelHtml) : []);
@@ -1291,8 +1293,11 @@ function mapMissai(ch) {
     alternate = greetings.slice(1);
   }
   if (!first) {
-    var fb = descText || summary;
-    if (fb) { first = fb; source = 'description-text'; }
+    // 原卡没有开场白：用明确标注的占位，绝不拿 description 顶替（否则两栏永远一模一样）
+    var ph = '（本卡在原文件中没有提供开场白，这里是自动生成的占位内容，可在角色卡的「开场白」里替换。）';
+    if (summary) ph += '\n\n【设定摘要】' + summary.slice(0, 300);
+    first = ph;
+    source = 'placeholder';
   }
   if (panelHtml && cfg.keepPanel && source !== 'panel:' + kind) {
     // 面板没被当作开场白时也保留下来，放进 swipe 第一位
@@ -1306,13 +1311,11 @@ function mapMissai(ch) {
   var description;
   if (cfg.keepPanel) description = rawDesc || summary;
   else if (openSec && keepSecs.length) description = keepSecs.map(function (s) { return s.text; }).join('\n\n');
-  else description = descText || summary;
-  if (source === 'description-text' && !cfg.keepPanel && cfg.trimDesc !== false) {
-    description = trimDescWhenGreetingIsDesc(description, 300);
-  }
-  var scenarioText = String(ch.scenario || '').trim() || pd.parts.world;
+  else description = keepSecs.length ? keepSecs.map(function (s) { return s.text; }).join('\n\n') : (descText || summary);
+  if (!cfg.keepPanel && !openSec && description === first) description = descText || summary;
+  var scenarioText = String(ch.scenario || '').trim() || worldSecs.map(function (s) { return s.text; }).join('\n\n') || pd.parts.world;
 
-  var personality = String(ch.personality || '').trim() || pd.parts.identity;
+  var personality = String(ch.personality || '').trim() || profileSecs.map(function (s) { return s.text; }).join('\n\n') || pd.parts.identity;
   var systemPrompt = String(ch.systemPrompt || '').trim() || pd.parts.system;
   var postHistory = [
     String(ch.postHistoryInstructions || '').trim(),
@@ -5373,6 +5376,9 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
+
+
 
 
 

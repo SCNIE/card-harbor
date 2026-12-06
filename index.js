@@ -2870,7 +2870,7 @@ function recFromMapped(item, mapped, avatar, extra) {
     hasBook: !!d.character_book,
     // 列表渲染只读这里的快照，不去碰角色卡本体（卡多时不卡顿）
     tags: (d.tags || []).slice(0, 8).map(function (t) { return String(t); }),
-    desc: clip(String(d.description || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160),
+    desc: clip(htmlToText(String(d.description || '')).replace(/\s+/g, ' ').trim(), 160),
     at: Date.now(),
     updatedAt: Date.now(),
     mapVer: VERSION
@@ -3446,7 +3446,6 @@ var BROWSE_HTML = [
   '      <div class="ch-field"><label>中继前缀（蜜丝AI 直连被 CORS 挡时用）</label><input id="ch-c-relayPrefix" placeholder="https://你的反代/?url=" /></div>',
   '      <div class="ch-field ch-field-inline"><label>导入不再二次确认（点了就导）</label><input type="checkbox" id="ch-c-skipConfirm" /></div>',
   '      <div class="ch-field ch-field-inline"><label>列表封面走小图代理（省流量、手机更顺）</label><input type="checkbox" id="ch-c-thumbProxy" /></div>',
-  '      <div class="ch-field ch-field-inline"><label>开场白取自正文时精简 description（省 token）</label><input type="checkbox" id="ch-c-trimDesc" /></div>',
   '      <div class="ch-field ch-field-inline"><label>导入角色书（世界书）</label><input type="checkbox" id="ch-c-withBook" /></div>',
   '      <div class="ch-field"><label>检测到更新时</label><select id="ch-c-updateMode">',
   '        <option value="inplace">原地更新同一张卡</option>',
@@ -5170,7 +5169,6 @@ function fillSettings() {
   set('ch-c-relayPrefix', cfg.relayPrefix);
   setChk('ch-c-skipConfirm', cfg.skipConfirm !== false);
   setChk('ch-c-thumbProxy', cfg.thumbProxy !== false);
-  setChk('ch-c-trimDesc', cfg.trimDesc !== false);
   setChk('ch-c-withBook', cfg.withBook);
   set('ch-c-updateMode', cfg.updateMode);
   setChk('ch-c-autoCheckOnOpen', cfg.autoCheckOnOpen);
@@ -5197,7 +5195,6 @@ function doSaveSettings() {
   cfg.relayPrefix = String(val('ch-c-relayPrefix') || '').trim();
   cfg.skipConfirm = chk('ch-c-skipConfirm');
   cfg.thumbProxy = chk('ch-c-thumbProxy');
-  cfg.trimDesc = chk('ch-c-trimDesc');
   cfg.withBook = chk('ch-c-withBook');
   cfg.updateMode = val('ch-c-updateMode') || 'inplace';
   cfg.autoCheckOnOpen = chk('ch-c-autoCheckOnOpen');
@@ -5381,6 +5378,9 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
+
+
 
 
 

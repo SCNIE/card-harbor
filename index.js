@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.4.7';
+var VERSION = '1.4.8';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -1997,6 +1997,240 @@ async function healEmptyAvatars() {
   return fixed;
 }
 
+// ------------------------------- 与酒馆原生列表保持一致 --------------------
+var ST_EV_BOUND = false;
+var LIB_SYNC_TIMER = null;
+
+function scheduleRender() {
+  try { if (UI.tab === 'recs') renderRecs(); } catch (e) { /* ignore */ }
+}
+
+// 原生列表一变（进列表页 / 删卡 / 改名 / 复制 / 编辑），稍等一下再对账：
+// 酒馆自己这会儿还在改 characters 数组，等它改完再比对。
+var LIB_SYNC_LAST = 0;
+
+function runLibrarySync() {
+  LIB_SYNC_TIMER = null;
+  if (UI.busy) { LIB_SYNC_TIMER = setTimeout(runLibrarySync, 1800); return; }
+  // 酒馆在浏览角色列表时会反复触发「列表已加载」，几秒内只对一次账
+  if (Date.now() - (LIB_SYNC_LAST || 0) < 4000) {
+    LIB_SYNC_TIMER = setTimeout(runLibrarySync, 3000);
+    return;
+  }
+  LIB_SYNC_LAST = Date.now();
+  scanLibrary().then(function (r) {
+    if (r && (r.added || r.removed || r.unbound || r.merged || r.bound)) scheduleRender();
+  }).catch(function () { /* ignore */ });
+}
+
+function scheduleLibrarySync(delay) {
+  if (LIB_SYNC_TIMER) return;
+  LIB_SYNC_TIMER = setTimeout(runLibrarySync, delay || 1000);
+}
+
+function recsHavingAvatar(av) {
+  var db = loadDB(), out = [];
+  if (!av) return out;
+  Object.keys(db.items).forEach(function (k) {
+    var r = db.items[k];
+    if (r && String(r.avatar || '') === String(av)) out.push(r);
+  });
+  return out;
+}
+
+// 酒馆里删了卡：本地记录跟着删；站点记录解绑保留（能重新导入）
+function removeRecForAvatar(av) {
+  if (!av) return;
+  var db = loadDB(), changed = false;
+  Object.keys(db.items).forEach(function (k) {
+    var r = db.items[k];
+    if (!r || String(r.avatar || '') !== String(av)) return;
+    if (r.site === 'local') { delete db.items[k]; changed = true; return; }
+    var prev = (r.prevAvatars || []).slice();
+    prev.push(String(av));
+    r.prevAvatars = prev.slice(-5);
+    r.avatar = '';
+    r.lostAt = Date.now();
+    changed = true;
+  });
+  if (changed) { saveDB(); flushDB(); scheduleRender(); }
+}
+
+// 酒馆里改名：记录里的 avatar / 本地记录主键一起换
+function renameRecAvatar(oldAv, newAv) {
+  if (!oldAv || !newAv || oldAv === newAv) return;
+  var db = loadDB(), changed = false;
+  var oldKey = recKey('local', oldAv);
+  var lr = db.items[oldKey];
+  if (lr) {
+    delete db.items[oldKey];
+    lr.id = String(newAv);
+    lr.avatar = String(newAv);
+    lr.updatedAt = Date.now();
+    db.items[recKey('local', newAv)] = lr;
+    changed = true;
+  }
+  Object.keys(db.items).forEach(function (k) {
+    var r = db.items[k];
+    if (r && r.site !== 'local' && String(r.avatar || '') === String(oldAv)) {
+      var prev = (r.prevAvatars || []).slice();
+      prev.push(String(oldAv));
+      r.prevAvatars = prev.slice(-5);
+      r.avatar = String(newAv);
+      changed = true;
+    }
+  });
+  if (changed) { saveDB(); flushDB(); scheduleRender(); }
+  else scheduleLibrarySync(500);
+}
+
+function localRecFromChar(c) {
+  var d = cardDataOf(c || {});
+  var av = String((c && c.avatar) || '');
+  var name = String(d.name || (c && c.name) || av || '未命名');
+  var hasFull = !!(d.first_mes || d.description);
+  var fp = hasFull ? fpFullOf(name, d.first_mes || '', d.description || '') : '';
+  return {
+    site: 'local', id: av, name: name, avatar: av,
+    fpMain: hasFull ? fpMainOf(name, d.first_mes || '') : '',
+    fpFull: fp, hash: fp,
+    at: Date.now(), updatedAt: Date.now(),
+    chars: (d.tags || []).length,
+    tags: (d.tags || []).slice(0, 8).map(function (t) { return String(t); }),
+    desc: d.description ? clip(String(d.description).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160) : ''
+  };
+}
+
+// 酒馆里新建/复制了卡：记录里补一条本地记录（已有任何记录绑着这张卡就不重复加）
+function addLocalRecForAvatar(av) {
+  if (!av) return;
+  if (recsHavingAvatar(av).length) return;
+  var c = findCharByAvatar(charsFromCtx(), av);
+  if (!c) { scheduleLibrarySync(700); return; }
+  var db = loadDB();
+  db.items[recKey('local', av)] = localRecFromChar(c);
+  saveDB(); flushDB(); scheduleRender();
+}
+
+// 酒馆里编辑了卡：把名字/标签/简介快照刷一遍
+function refreshRecFromChar(ch) {
+  var av = String((ch && ch.avatar) || '');
+  if (!av) return;
+  var db = loadDB(), changed = false;
+  Object.keys(db.items).forEach(function (k) {
+    var r = db.items[k];
+    if (r && String(r.avatar || '') === av) { if (refreshRecSnapshot(r, ch)) changed = true; }
+  });
+  if (changed) { saveDB(); scheduleRender(); }
+}
+
+function bindStEvents() {
+  if (ST_EV_BOUND) return false;
+  var S;
+  try { S = st(); } catch (e) { return false; }
+  if (!S || !S.eventSource || typeof S.eventSource.on !== 'function') return false;
+  var ET = S.eventTypes || S.event_types || {};
+  if (!ET || !ET.CHARACTER_DELETED) return false;
+  ST_EV_BOUND = true;
+  try {
+    S.eventSource.on(ET.CHARACTER_PAGE_LOADED, function () { scheduleLibrarySync(1200); });
+    S.eventSource.on(ET.CHARACTER_DELETED, function (data) {
+      var av = '';
+      if (data) {
+        if (data.character && data.character.avatar) av = data.character.avatar;
+        else if (data.avatar) av = data.avatar;
+        else if (data.id !== undefined) {
+          var c = charsFromCtx()[Number(data.id)];
+          av = c && c.avatar;
+        }
+      }
+      if (av) removeRecForAvatar(String(av)); else scheduleLibrarySync(600);
+    });
+    S.eventSource.on(ET.CHARACTER_RENAMED, function (oldAv, newAv) { renameRecAvatar(oldAv, newAv); });
+    S.eventSource.on(ET.CHARACTER_DUPLICATED, function (d) {
+      if (d && d.newAvatar) addLocalRecForAvatar(String(d.newAvatar)); else scheduleLibrarySync(700);
+    });
+    S.eventSource.on(ET.CHARACTER_EDITED, function (d) {
+      var ch = d && (d.character || (d.detail && d.detail.character));
+      if (ch && ch.avatar) refreshRecFromChar(ch); else scheduleLibrarySync(700);
+    });
+    return true;
+  } catch (e) {
+    warn('挂酒馆角色事件失败', e);
+    return false;
+  }
+}
+
+// ------------------------------- 导入断点续传 ------------------------------
+// 批量导入开始时把队列写进记录库，每完成一张就划掉一张；中途退出/被杀，
+// 下次打开会自动接着导剩下的，不会出现「退出重进后没导完」。
+function saveJob(items) {
+  var db = loadDB();
+  db.job = {
+    at: Date.now(),
+    items: (items || []).map(function (it) {
+      return { site: it.site, id: String(it.id), name: it.name || '', rev: it.rev || '' };
+    })
+  };
+  saveDB();
+}
+
+function dropJobItem(site, id) {
+  var db = loadDB();
+  if (!db.job || !db.job.items) return;
+  db.job.items = db.job.items.filter(function (x) {
+    return !(x.site === site && String(x.id) === String(id));
+  });
+  if (!db.job.items.length) delete db.job;
+  saveDB();
+}
+
+function clearJob() {
+  var db = loadDB();
+  if (db.job) { delete db.job; saveDB(); }
+}
+
+async function resumeJob() {
+  var job = loadDB().job;
+  if (!job || !job.items || !job.items.length) return;
+  if (Date.now() - (job.at || 0) > 24 * 3600 * 1000) { clearJob(); flushDB(); return; }
+  if (UI.busy) { setTimeout(function () { resumeJob().catch(function () {}); }, 4000); return; }
+  // 角色列表还没加载完就别开工：这时候查重会退回整库拉取，手机上很贵
+  if (!charsFromCtx().length && UI.resumeTries < 3) {
+    UI.resumeTries = (UI.resumeTries || 0) + 1;
+    setTimeout(function () { resumeJob().catch(function () {}); }, 3000);
+    return;
+  }
+  var total = job.items.length;
+  UI.busy = true;
+  showProgress(0, total, '继续上次没导完的 ' + total + ' 张…');
+  var ok = 0, bad = 0;
+  try {
+    while (true) {
+      var j = loadDB().job;
+      if (!j || !j.items || !j.items.length) break;
+      var it = j.items[0];
+      var r;
+      try { r = await importOne(it, { mode: 'skip' }); } catch (e) { r = { ok: false, msg: errMsg(e) }; }
+      if (r && r.ok) { ok++; dropJobItem(it.site, it.id); }
+      else {
+        bad++;
+        it.t = (it.t || 0) + 1;
+        if (it.t >= 2) dropJobItem(it.site, it.id); else saveDB();
+      }
+      try { flushDB(); } catch (e2) { /* ignore */ }
+      var left = (loadDB().job && loadDB().job.items) ? loadDB().job.items.length : 0;
+      showProgress(total - left, total, '继续导入 ' + (total - left) + '/' + total + '：《' + (it.name || '') + '》');
+    }
+  } catch (e3) { /* ignore */ }
+  clearJob();
+  try { flushDB(); } catch (e4) { /* ignore */ }
+  UI.busy = false;
+  if (ok || bad) flash('上次没导完的已处理：成功 ' + ok + (bad ? ('，失败 ' + bad) : ''), 4600, bad ? 'warn' : 'success');
+  hideProgress(6000);
+  renderRecs();
+}
+
 function formBodyOf(card) {
   var d = card.data || {};
   var fd = new FormData();
@@ -2189,7 +2423,9 @@ var LIB_CACHE = { at: 0, chars: null, index: null };
 async function library(force) {
   var now = Date.now();
   if (!force && LIB_CACHE.chars && now - LIB_CACHE.at < 20000) return LIB_CACHE.chars;
-  var chars = await listCharacters();
+  // 优先用前端已加载的角色列表：手机上调 /api/characters/all 一次就是几十 MB，光解析就要好几秒
+  var chars = charsFromCtx();
+  if (!chars.length) chars = await listCharacters();
   LIB_CACHE.chars = chars;
   LIB_CACHE.at = now;
   var index = {};
@@ -2202,6 +2438,22 @@ async function library(force) {
   });
   LIB_CACHE.index = index;
   return chars;
+}
+
+// 新建的卡直接塞进前端角色列表：这样「一键聊天」能按 avatar 拿到索引，
+// 又不用在手机上整库重拉一遍（那是导入结束卡很久的根源）。
+function pushCtxChar(avatar, card) {
+  try {
+    var S = st();
+    if (!S || !Array.isArray(S.characters) || !avatar) return false;
+    var av = String(avatar);
+    if (findCharByAvatar(S.characters, av)) return false;
+    S.characters.push({
+      avatar: av, name: av, chat: '', create_date: '', fav: false,
+      data: (card && card.data) || { name: av }
+    });
+    return true;
+  } catch (e) { return false; }
 }
 
 function invalidateLibrary() {
@@ -2291,6 +2543,36 @@ async function resolveDup(item, card) {
     return out;
   }
 
+  // 酒馆开了「浅角色列表」时，前端列表没有 description/first_mes，算不出指纹：
+  // 名字对得上就单读这一张确认内容，避免把已有的卡又导一遍（只多一次请求）
+  var nameHit = null;
+  try {
+    var target = fpNorm(d.name || '');
+    var charsNow = LIB_CACHE.chars || [];
+    for (var m = 0; m < charsNow.length && target; m++) {
+      var dm = cardDataOf(charsNow[m]);
+      if (fpNorm(dm.name || charsNow[m].name || '') === target) { nameHit = charsNow[m]; break; }
+    }
+  } catch (eName) { nameHit = null; }
+  if (nameHit && nameHit.avatar && !(cardDataOf(nameHit).description || cardDataOf(nameHit).first_mes)) {
+    try {
+      var fullCard = await fetchCharacterFullLight(nameHit.avatar);
+      if (fullCard) {
+        var fd = cardDataOf(fullCard);
+        var fpFullCard = fpFullOf(fd.name, fd.first_mes || '', fd.description || '');
+        if (fpFullCard && fpFullCard === fpFull) {
+          out.kind = 'library';
+          out.char = fullCard;
+          return out;
+        }
+        // 名字一样但内容不同：当疑似卡处理（默认也会作为新卡导入，只是提示更明确）
+        out.kind = 'suspect';
+        out.rec = null;
+        return out;
+      }
+    } catch (eFull) { /* ignore */ }
+  }
+
   out.kind = 'new';
   return out;
 }
@@ -2357,12 +2639,12 @@ async function verifyCreated(avatar, card) {
 }
 
 async function resolveAvatarByName(name) {
-  try { await refreshCharacterList(); } catch (e) { /* ignore */ }
-  var chars = [];
-  try {
-    var S = st();
-    if (S && Array.isArray(S.characters)) chars = S.characters;
-  } catch (e) { /* ignore */ }
+  var chars = charsFromCtx();
+  if (!chars.length) {
+    // 前端列表还是空的（刚启动）：才刷一次，平时不拉整库
+    try { await refreshCharacterList(); } catch (e) { /* ignore */ }
+    chars = charsFromCtx();
+  }
   if (!chars.length) {
     try { chars = await listCharacters(); } catch (e2) { chars = []; }
   }
@@ -2412,7 +2694,10 @@ async function createWithFallback(card, avatarBlob) {
     // 兜底：宿主没回文件名时，按卡名在前端角色列表里找一次（只刷一次列表，不整库枚举）
     avatar = await resolveAvatarByName(card.data.name);
   }
-  if (avatar) registerCharCache(avatar, card);
+  if (avatar) {
+    registerCharCache(avatar, card);
+    pushCtxChar(avatar, card);
+  }
   return avatar;
 }
 
@@ -2425,7 +2710,11 @@ async function updateExisting(rec, card, avatarBlob) {
   try {
     await editCharacter(card, avatarBlob, rec.avatar, oldChar);
     invalidateLibrary();
-    try { await refreshCharacterList(); } catch (e) { /* ignore */ }
+    // 不整库重拉：直接把前端列表里这张卡的数据换成刚写进去的
+    try {
+      var live = findCharByAvatar(charsFromCtx(), rec.avatar);
+      if (live) { live.data = card.data; live.name = String(rec.avatar || live.name); }
+    } catch (eL) { /* ignore */ }
     return { mode: 'edit', avatar: rec.avatar };
   } catch (e) {
     warn('原地更新失败，改为删除后重建（聊天保留）', e);
@@ -2566,78 +2855,164 @@ async function importOne(item, opts) {
 }
 
 // ------------------------------- 记录：扫描 / 检查更新 ---------------------
-async function scanLibrary(onProgress) {
-  // 优先用前端已经加载好的角色列表；只有在列表为空时才走一次接口。
-  // 老版这里是 listCharacters()（整库 /api/characters/all），大库一次性解析几十 MB，
-  // 手机 WebView 直接被系统杀掉，于是“扫描扫到一半闪退”。
-  var chars = charsFromCtx();
-  if (!chars.length) chars = await listCharacters();
-  if (!chars.length) return { total: 0, added: 0, bound: 0 };
-  var db = loadDB();
-  var byFp = {};
-  Object.keys(db.items).forEach(function (k) {
-    var r = db.items[k];
-    if (r && r.fpFull) byFp[r.fpFull] = r;
-  });
-  var added = 0, bound = 0;
-  for (var i = 0; i < chars.length; i++) {
-    var c = chars[i];
-    var d = cardDataOf(c);
-    // 前端列表常是浅数据（没有 first_mes/description）：只对缺字段的单张补读，逐张来，不整库重拉
-    if (!d.first_mes && !d.description) {
-      try {
-        var full = await fetchCharacterFullLight(c.avatar);
-        if (full) { c = full; d = cardDataOf(full); }
-      } catch (e) { /* 读不到就按现有字段登记 */ }
-    }
-    var name = d.name || c.name || '未命名';
-    var first = d.first_mes || '';
-    var desc = d.description || '';
-    var fpMain = fpMainOf(name, first);
-    var fpFull = fpFullOf(name, first, desc);
-    var key = recKey('local', c.avatar || name);
-    if (!db.items[key]) {
-      db.items[key] = {
-        site: 'local', id: c.avatar || name, name: name,
-        avatar: c.avatar || '', fpMain: fpMain, fpFull: fpFull, hash: fpFull,
-        at: Date.now(), updatedAt: Date.now(), chars: (d.tags || []).length,
-        tags: (d.tags || []).slice(0, 8).map(function (t) { return String(t); }),
-        desc: clip(String(desc).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160)
-      };
-      added++;
-    } else {
-      // 老记录也可能没有快照：扫描时顺手补齐，列表就不必再去读卡
-      var old = db.items[key];
-      old.tags = (d.tags || []).slice(0, 8).map(function (t) { return String(t); });
-      old.desc = clip(String(desc).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160);
-      if (!old.avatar && c.avatar) { old.avatar = c.avatar; bound++; }
-    }
-    var hit = byFp[fpFull];
-    if (hit) {
-      // 站点记录也同步一份快照，供列表搜索与展示
-      hit.tags = (d.tags || []).slice(0, 8).map(function (t) { return String(t); });
-      hit.desc = clip(String(desc).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160);
-    }
-    if (hit && !hit.avatar) {
-      hit.avatar = c.avatar || '';
-      bound++;
-    }
-    if (i % 20 === 0) {
-      if (onProgress) onProgress(i + 1, chars.length);
-      await sleep(0); // 让出主线程，避免一次循环把 UI 卡死
-    }
+// 用列表里的卡刷新记录快照（标签/简介/名字/指纹）。只动展示字段，不改 at / updatedAt，
+// 免得每同步一次记录顺序就乱跳。
+function refreshRecSnapshot(rec, c) {
+  if (!rec || !c) return false;
+  var d = cardDataOf(c);
+  var changed = false;
+  if (d.name && String(d.name) !== rec.name) { rec.name = String(d.name); changed = true; }
+  if (d.first_mes || d.description) {
+    try {
+      var fp = fpFullOf(d.name, d.first_mes || '', d.description || '');
+      if (fp && rec.fpFull !== fp) { rec.fpFull = fp; rec.hash = fp; changed = true; }
+      var fm = fpMainOf(d.name, d.first_mes || '');
+      if (fm && rec.fpMain !== fm) { rec.fpMain = fm; changed = true; }
+    } catch (e) { /* ignore */ }
   }
-  // 指纹对不上的（站点改过名、卡在酒馆里被编辑过）再按名字宽松对一次，
-  // 这一轮之后还显示「无卡」就真的是卡不在库里了
-  Object.keys(db.items).forEach(function (k) {
-    var r = db.items[k];
-    if (!r || r.site === 'local' || r.avatar) return;
-    var hitName = matchRecChar(chars, r);
-    if (hitName && hitName.avatar) { r.avatar = String(hitName.avatar); bound++; }
+  if (Array.isArray(d.tags) && d.tags.length) {
+    var tags = d.tags.slice(0, 8).map(function (t) { return String(t); });
+    if ((rec.tags || []).join('|') !== tags.join('|')) { rec.tags = tags; changed = true; }
+  }
+  if (d.description) {
+    var desc = clip(String(d.description).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160);
+    if (desc && rec.desc !== desc) { rec.desc = desc; changed = true; }
+  }
+  if (Array.isArray(d.tags)) rec.chars = d.tags.length;
+  return changed;
+}
+
+// 扫描 = 让扩展的记录跟酒馆原生角色列表对齐：
+// - 原生列表里的卡，记录里只留一条（有站点记录就用站点那条，没有才建 local）；
+// - 原生里已经没有的卡：local 记录删掉，站点记录解绑保留（之后还能一键重新导入）；
+// - 全程只用前端已加载的列表，不再整库 /api/characters/all、也不再逐张 /api/characters/get，
+//   手机上不会再出现「扫到一半卡住/闪退」。
+async function scanLibrary(onProgress) {
+  var chars = charsFromCtx();
+  if (!chars.length) chars = await listCharacters(); // 冷启动前端列表还没加载时兜一次
+  if (!chars.length) return { total: 0, added: 0, removed: 0, bound: 0, unbound: 0, merged: 0 };
+
+  var db = loadDB();
+  var items = db.items;
+  var nativeByAv = {};
+  chars.forEach(function (c) { if (c && c.avatar) nativeByAv[String(c.avatar)] = c; });
+
+  var added = 0, removed = 0, bound = 0, unbound = 0, merged = 0, touched = 0;
+
+  // 1) 本地记录：库里没有的删掉；同一张卡已经有站点记录顶着的，本地这条是重复行，合并后删掉
+  Object.keys(items).forEach(function (k) {
+    var r = items[k];
+    if (!r || r.site !== 'local') return;
+    var av = String(r.avatar || '');
+    if (av && nativeByAv[av]) return;
+    // 头像文件名对不上（卡被改名/重存过）：先按名字或指纹找回真卡，找到就把记录迁过去
+    var hitSelf = matchRecChar(chars, r);
+    if (hitSelf && hitSelf.avatar) {
+      var nav = String(hitSelf.avatar);
+      var prevSelf = (r.prevAvatars || []).slice();
+      if (r.avatar) prevSelf.push(String(r.avatar));
+      delete items[k];
+      r.avatar = nav;
+      r.id = nav;
+      r.prevAvatars = prevSelf.slice(-5);
+      r.name = String(cardDataOf(hitSelf).name || r.name || nav);
+      r.updatedAt = Date.now();
+      items[recKey('local', nav)] = r;
+      bound++; touched++;
+      return;
+    }
+    delete items[k];
+    removed++; touched++;
   });
-  saveDB();
-  flushDB();
-  return { total: chars.length, added: added, bound: bound };
+  var byAvatar = {};
+  Object.keys(items).forEach(function (k) {
+    var r = items[k];
+    if (!r || !r.avatar) return;
+    var cur = byAvatar[String(r.avatar)];
+    if (!cur || (cur.site === 'local' && r.site !== 'local')) byAvatar[String(r.avatar)] = r;
+  });
+  Object.keys(items).forEach(function (k) {
+    var r = items[k];
+    if (!r || r.site !== 'local') return;
+    var owner = byAvatar[String(r.avatar)];
+    if (!owner || owner === r) return;
+    // 站点记录才是这张卡的正主：把本地快照并过去，删掉重复的本地行
+    if (!owner.cover && r.cover) owner.cover = r.cover;
+    if (!owner.desc && r.desc) owner.desc = r.desc;
+    if ((!owner.tags || !owner.tags.length) && r.tags) owner.tags = r.tags;
+    if (!owner.fpFull && r.fpFull) owner.fpFull = r.fpFull;
+    if (owner.fav === undefined && r.fav !== undefined) owner.fav = r.fav;
+    if (owner.favAt === undefined && r.favAt !== undefined) owner.favAt = r.favAt;
+    if (!owner.note && r.note) owner.note = r.note;
+    if (r.at && (!owner.at || r.at < owner.at)) owner.at = r.at;
+    delete items[k];
+    merged++; touched++;
+  });
+
+  // 2) 站点记录：卡还在就刷新快照；卡被删了就解绑（记录留着，记录页显示站点封面 + 「未绑定」）
+  Object.keys(items).forEach(function (k) {
+    var r = items[k];
+    if (!r || r.site === 'local' || !r.avatar) return;
+    var av = String(r.avatar);
+    var c = nativeByAv[av];
+    if (!c) {
+      var prev = (r.prevAvatars || []).slice();
+      prev.push(av);
+      r.prevAvatars = prev.slice(-5);
+      r.avatar = '';
+      r.lostAt = Date.now();
+      unbound++; touched++;
+      return;
+    }
+    if (refreshRecSnapshot(r, c)) touched++;
+  });
+
+  // 3) 还有没绑上的记录（站点卡换过名/卡被改名）：用现成列表按指纹、卡名补绑一次
+  Object.keys(items).forEach(function (k) {
+    var r = items[k];
+    if (!r || r.avatar || r.site === 'local') return;
+    var hit = matchRecChar(chars, r);
+    if (hit && hit.avatar) {
+      r.avatar = String(hit.avatar);
+      if (!r.name && hit.avatar) r.name = String(hit.avatar);
+      bound++; touched++;
+      refreshRecSnapshot(r, hit);
+    }
+  });
+
+  // 4) 剩下没有对应记录的原生卡：登记成 local 记录（一张卡只会有一条）
+  byAvatar = {};
+  Object.keys(items).forEach(function (k) {
+    var r = items[k];
+    if (r && r.avatar) byAvatar[String(r.avatar)] = r;
+  });
+  for (var i = 0; i < chars.length; i++) {
+    var c2 = chars[i];
+    if (!c2 || !c2.avatar) continue;
+    var av2 = String(c2.avatar);
+    if (byAvatar[av2]) continue;
+    var d2 = cardDataOf(c2);
+    var name2 = d2.name || c2.name || '未命名';
+    var hasFull = !!(d2.first_mes || d2.description);
+    var fpFull2 = hasFull ? fpFullOf(name2, d2.first_mes || '', d2.description || '') : '';
+    var key2 = recKey('local', av2);
+    items[key2] = {
+      site: 'local', id: av2, name: String(name2),
+      avatar: av2, fpMain: hasFull ? fpMainOf(name2, d2.first_mes || '') : '',
+      fpFull: fpFull2, hash: fpFull2,
+      at: Date.now(), updatedAt: Date.now(),
+      chars: (d2.tags || []).length,
+      tags: (d2.tags || []).slice(0, 8).map(function (t) { return String(t); }),
+      desc: d2.description ? clip(String(d2.description).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160) : ''
+    };
+    byAvatar[av2] = items[key2];
+    added++; touched++;
+    if (onProgress && i % 40 === 0) onProgress(i + 1, chars.length);
+  }
+
+  if (touched) { saveDB(); flushDB(); }
+  else { saveDB(); }
+  return { total: chars.length, added: added, removed: removed, bound: bound, unbound: unbound, merged: merged };
 }
 
 async function checkUpdateFor(rec) {
@@ -3634,7 +4009,7 @@ async function importerOne(it) {
   showProgress(0, 1, '正在导入《' + it.name + '》…');
   setStatus('正在导入《' + it.name + '》…');
   var r = await importOne(it, { mode: 'skip' });
-  try { await refreshCharacterList(); } catch (e) { /* ignore */ }
+  // 新建的卡已由 pushCtxChar 推进前端列表，不再整库刷新（手机上那是几秒的卡顿）
   UI.status[key] = r.ok
     ? { kind: r.status === 'skip' ? 'warn' : 'ok', text: r.msg }
     : { kind: 'err', text: '失败' };
@@ -3665,6 +4040,9 @@ async function importSelection() {
     });
     if (!yesAll) return;
   }
+  // 队列先落盘：中途退出/被杀，下次打开能接着导剩下的
+  saveJob(items);
+  try { flushDB(); } catch (eJ) { /* ignore */ }
   var total = items.length;
   UI.busy = true;
   setImportBtnBusy(true, '导入中…');
@@ -3697,9 +4075,12 @@ async function importSelection() {
         ? { kind: r.status === 'skip' ? 'warn' : 'ok', text: r.msg }
         : { kind: 'err', text: '失败：' + clip(r.msg, 20) };
       if (r.ok) UI.selected[key] = false;
+      if (r.ok) dropJobItem(it.site, it.id);
       refreshRowBadge(key);
       updateSelInfo();
       doneCount++;
+      // 每导完几张就落一次盘：中途被杀/退出，已完成的记录不会白导
+      if (doneCount % 4 === 0) { try { flushDB(); } catch (e4) { /* ignore */ } }
       var tip = '已完成 ' + doneCount + '/' + total + '：《' + (it.name || '') + '》';
       showProgress(doneCount, total, tip);
       setStatus(tip);
@@ -3713,9 +4094,10 @@ async function importSelection() {
   UI.busy = false;
   setImportBtnBusy(false);
   updateSelInfo();
+  clearJob();
   flushDB(); // 整批立即落盘，避免用户导入完马上退出丢掉台账
-  // 整批结束再刷一次前端角色列表（进入聊天靠它拿 avatar → id）
-  try { await refreshCharacterList(); } catch (e2) { /* ignore */ }
+  // 新卡已经直接塞进前端列表（pushCtxChar），这里不再整库重拉：
+  // 手机上 getCharacters 会把几十 MB 全量解析一遍，正是「完成时卡很久」的根源。
   // 列表新鲜了：把还没绑上头像的记录补绑一次（显示「无卡」的都在这批里修掉）
   var healed = 0;
   try { healed = await healEmptyAvatars(); } catch (e3) { /* ignore */ }
@@ -3855,10 +4237,24 @@ function recSearchHay(r) {
     .join(' ').toLowerCase();
 }
 
-async function renderRecs() {
+// 记录列表的内容指纹：翻页/搜索/排序/任何一条记录的展示字段变了才算变
+function recListSig(all) {
+  var parts = [REC.page, REC.kw || '', cfg.recSort || '', recPageSize(), (all || []).length];
+  (all || []).forEach(function (r) {
+    parts.push(r.site, r.id, r.avatar || '', r.name || '', r.updatedAt || r.at || 0,
+      r.fav ? 1 : 0, r.updateAvailable ? 1 : 0, (r.note || '').length);
+  });
+  return parts.join('~');
+}
+
+async function renderRecs(force) {
   var list = $('ch-rec-list');
   if (!list) return;
   var all = allRecs().sort(function (a, b) { return (b.updatedAt || b.at || 0) - (a.updatedAt || a.at || 0); });
+  // 切来切去不用重画：内容没变就直接跳过（每次重画几十行 + 几十张图，手机上很明显）
+  var sig = recListSig(all);
+  if (!force && sig === REC.sig && list.firstChild) return;
+  REC.sig = sig;
 
   var kw = String(REC.kw || '').trim().toLowerCase();
   var filtered = !kw ? all : all.filter(function (r) { return recSearchHay(r).indexOf(kw) >= 0; });
@@ -4326,13 +4722,13 @@ function selectRecPage() {
   var keys = REC.sliceKeys || [];
   if (!keys.length) { flash('当前页没有可选的卡', 2200, 'warn'); return; }
   keys.forEach(function (k) { REC.sel[k] = true; });
-  renderRecs();
+  renderRecs(true);
   flash('已勾选本页 ' + keys.length + ' 条', 2200, 'info');
 }
 
 function clearRecSel() {
   REC.sel = {};
-  renderRecs();
+  renderRecs(true);
   flash('已取消勾选', 1800, 'info');
 }
 
@@ -4343,7 +4739,7 @@ function selectRecAll() {
   var sel = {};
   all.forEach(function (r) { sel[recKey(r.site, r.id)] = true; });
   REC.sel = sel;
-  renderRecs();
+  renderRecs(true);
   flash('已选中全部 ' + all.length + ' 条记录', 2400, 'info');
 }
 
@@ -4468,11 +4864,17 @@ async function doScan() {
   if (stat) stat.textContent = '正在读取角色库…';
   try {
     var r = await scanLibrary(function (i, n) {
-      if (stat) stat.textContent = '扫描中 ' + i + '/' + n;
+      if (stat) stat.textContent = '同步中 ' + i + '/' + n;
     });
-    if (stat) stat.textContent = '扫描完成：角色 ' + r.total + ' 张，新登记 ' + r.added + '，绑定到站点记录 ' + r.bound;
-    flash('扫描完成：新登记 ' + r.added + ' 条');
-    renderRecs();
+    var parts = ['角色 ' + r.total + ' 张', '新增 ' + r.added];
+    if (r.removed) parts.push('移除已删卡 ' + r.removed);
+    if (r.merged) parts.push('合并重复行 ' + r.merged);
+    if (r.bound) parts.push('补绑 ' + r.bound);
+    if (r.unbound) parts.push('解绑 ' + r.unbound);
+    var msg = '同步完成：' + parts.join('，');
+    renderRecs(true);
+    if (stat) stat.textContent = msg;
+    flash(msg, 4200, 'success');
   } catch (e) {
     if (stat) stat.textContent = '扫描失败：' + errMsg(e);
   } finally {
@@ -4484,9 +4886,9 @@ async function doRebindAll() {
   if (UI.busy) return;
   UI.busy = true;
   var stat = $('ch-rec-status');
-  if (stat) stat.textContent = '正在读取角色库…';
+  if (stat) stat.textContent = '正在匹配角色库…';
   try {
-    await refreshCharacterList();
+    // 只用前端已加载的列表：手机上调一次 /api/characters/all 就是几十 MB，必卡
     var chars = charsFromCtx();
     if (!chars.length) chars = await listCharacters();
     var byAvatar = {};
@@ -4812,6 +5214,8 @@ function boot() {
   buildUI();
   mountSettingsEntry();
   log('已加载 v' + VERSION + '，记录 ' + recCount() + ' 条');
+  // 挂上酒馆的角色事件：删卡 / 改名 / 复制 / 编辑 / 列表刷新后，扩展记录跟着变
+  if (!bindStEvents()) setTimeout(function () { bindStEvents(); }, 2600);
   // 界面先用 localStorage 里的旧副本秒开，再异步切到 IndexedDB（有更新的数据会自动重渲染）
   initDB().then(function () {
     // 打开就顺手补一次：老记录里挂着空 avatar 的，直接用现成角色列表对回来
@@ -4819,6 +5223,8 @@ function boot() {
   }).catch(function (e) { warn('记录库初始化失败', e); });
   // IndexedDB 打开慢（手机上尤其）时也别等它：本地副本先补一遍
   setTimeout(function () { healEmptyAvatars().catch(function () {}); }, 1000);
+  // 上次批量导入没跑完（中途退出/被杀）：自动接着导剩下的
+  setTimeout(function () { resumeJob().catch(function () {}); }, 3600);
 }
 
 if (document.readyState === 'loading') {
@@ -4829,6 +5235,15 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
+
+
+
+
+
+
+
+
 
 
 

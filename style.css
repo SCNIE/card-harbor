@@ -987,8 +987,6 @@ select#ch-rec-sort {
   }
 }
 
-/* 记录页多选删除 */
-.ch-selbox{flex:0 0 auto;width:18px;height:18px;margin:0 10px 0 2px;accent-color:#8b6cff;}
-.ch-selbar{gap:6px;align-items:center;flex-wrap:wrap;}
-.ch-selbar .ch-hint{margin-left:auto;}
+
+
 

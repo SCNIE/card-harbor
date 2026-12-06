@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.4.5';
+var VERSION = '1.4.6';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -2799,6 +2799,7 @@ var BROWSE_HTML = [
   '      <div class="ch-status" id="ch-rec-status"></div>',
   '      <div class="ch-row ch-row-wrap ch-selbar">',
   '        <button class="ch-btn ch-btn-mini" id="ch-rec-selall">全选本页</button>',
+  '        <button class="ch-btn ch-btn-mini" id="ch-rec-selallall">全选所有记录</button>',
   '        <button class="ch-btn ch-btn-mini" id="ch-rec-selnone">取消全选</button>',
   '        <button class="ch-btn ch-btn-mini ch-danger" id="ch-rec-delsel">删除所选</button>',
   '        <span class="ch-hint" id="ch-rec-selinfo">未选</span>',
@@ -3053,6 +3054,7 @@ function buildUI() {
   $('ch-checkup').addEventListener('click', function () { doCheckUpdates(); });
   $('ch-update-all').addEventListener('click', function () { applyAllUpdates(); });
   $('ch-rec-selall').addEventListener('click', function () { selectRecPage(); });
+  $('ch-rec-selallall').addEventListener('click', function () { selectRecAll(); });
   $('ch-rec-selnone').addEventListener('click', function () { clearRecSel(); });
   $('ch-rec-delsel').addEventListener('click', function () { deleteSelectedRecs(); });
   $('ch-export').addEventListener('click', doExport);
@@ -3876,22 +3878,11 @@ function recRow(rec) {
   var rk = recKey(rec.site, rec.id);
   row.setAttribute('data-key', rk);
 
-  var sel = document.createElement('input');
-  sel.type = 'checkbox';
-  sel.className = 'ch-selbox';
-  sel.checked = !!REC.sel[rk];
-  sel.title = '选中这条记录';
-  sel.addEventListener('click', function (e) {
-    e.stopPropagation();
-    REC.sel[rk] = sel.checked;
-    updateRecSelInfo();
-  });
-  row.appendChild(sel);
-  // 手机上没有方便的小复选框，点卡片空白处也能勾选
+  // 选中反馈跟浏览页导入一致：整行描边 + 「已选」标签，不再放左侧复选框
   row.addEventListener('click', function (e) {
     if (e.target && e.target.closest && e.target.closest('button, input, a')) return;
-    sel.checked = !sel.checked;
-    REC.sel[rk] = sel.checked;
+    REC.sel[rk] = !REC.sel[rk];
+    applyRecRowSelection(row, rk);
     updateRecSelInfo();
   });
 
@@ -3961,6 +3952,7 @@ function recRow(rec) {
   dm.addEventListener('click', function (e) { e.stopPropagation(); deleteRecDialog(rec); });
   acts.appendChild(dm);
   row.appendChild(acts);
+  applyRecRowSelection(row, rk);
   return row;
 }
 
@@ -4144,39 +4136,66 @@ async function deleteRecDialog(rec) {
     var av = await healRecAvatar(rec);
     if (av) { try { ch = await fetchCharacterFull(av); } catch (e2) { ch = null; } }
   }
-  var btns = [
-    { label: '取消', value: null },
-    { label: '只删记录', value: 'rec', kind: 'ghost' }
-  ];
-  if (ch) btns.push({ label: '删记录 + 删角色卡', value: 'both', kind: 'danger' });
   var v = await askChoice({
     title: '删除《' + (rec.name || '') + '》',
     detail: ch
-      ? '这张卡在角色库里还有实体。可以只清掉仓库台账，也可以连角色卡一起删（聊天记录会保留）。'
-      : '这条记录没有绑定角色库里的卡，删掉只影响仓库台账。',
-    buttons: btns
+      ? '这张卡在角色库里还有实体。选择要删除的范围（聊天=这张卡的所有聊天存档）：'
+      : '这条记录没有绑定角色库里的卡，删卡/删聊天会跳过。',
+    buttons: [
+      { label: '取消', value: null, kind: 'ghost' },
+      { label: '只删扩展里的记录', value: 'rec' },
+      { label: '只删角色卡', value: 'card' },
+      { label: '只删本卡聊天记录', value: 'chats' },
+      { label: '删角色卡 + 聊天记录', value: 'cardchat', kind: 'danger' },
+      { label: '删角色卡 + 聊天记录 + 扩展记录', value: 'all', kind: 'danger' }
+    ]
   });
   if (!v) return;
-  if (v === 'both') {
-    try {
-      if (String(rec.avatar || '').trim()) {
-        await deleteCharacter(rec.avatar, true);
-      }
-      invalidateLibrary();
-      dropCharFromCtx(rec.avatar);
-    } catch (e) {
-      flash('删卡失败：' + errMsg(e), 4200, 'error');
-      return;
+  var delCard = (v === 'card' || v === 'cardchat' || v === 'all');
+  var delChats = (v === 'chats' || v === 'cardchat' || v === 'all');
+  var delRecFlag = (v === 'rec' || v === 'all');
+  var av2 = String(rec.avatar || '').trim();
+  var chatN = 0;
+  try {
+    if (av2 && delCard) {
+      await deleteCharacter(av2, !delChats); // keepChats=true → 不连聊天一起删
+      dropCharFromCtx(av2);
     }
+    if (av2 && delChats && !delCard) chatN = await deleteCharacterChats(av2);
+  } catch (e) {
+    flash('删除失败：' + errMsg(e), 4200, 'error');
+    return;
   }
-  delRec(rec.site, rec.id);
-  flash(v === 'both' ? '已删除记录和角色卡' : '已删除记录', 2800, 'success');
+  if (delRecFlag) delRec(rec.site, rec.id);
+  flushDB();
+  var msg = '已删除';
+  if (delCard) msg += '角色卡';
+  if (delChats) msg += (msg === '已删除' ? '' : ' + ') + '聊天' + (chatN ? '(' + chatN + ')' : '');
+  if (delRecFlag) msg += (msg === '已删除' ? '' : ' + ') + '记录';
+  flash(msg, 2800, 'success');
+  invalidateLibrary();
   renderRecs();
 }
 
 // 多选删除：勾选若干条记录（可跨页），全选本页只是快速批量勾选
 function recSelKeys() {
   return Object.keys(REC.sel).filter(function (k) { return REC.sel[k]; });
+}
+
+// 与浏览页导入一致的选中反馈：整行描边 + 「已选」标签
+function applyRecRowSelection(row, key) {
+  if (!row) return;
+  var on = !!REC.sel[key];
+  row.classList.toggle('ch-card-selected', on);
+  var tag = row.querySelector('.ch-selected-tag');
+  if (on) {
+    if (!tag) {
+      var main = row.querySelector('.ch-card-main');
+      if (main) main.appendChild(el('span', 'ch-selected-tag', '已选'));
+    }
+  } else if (tag) {
+    tag.remove();
+  }
 }
 
 function updateRecSelInfo() {
@@ -4201,6 +4220,43 @@ function clearRecSel() {
   flash('已取消勾选', 1800, 'info');
 }
 
+// 全选所有记录（跨页，不只是当前页）
+function selectRecAll() {
+  var all = allRecs();
+  if (!all.length) { flash('还没有记录', 2200, 'warn'); return; }
+  var sel = {};
+  all.forEach(function (r) { sel[recKey(r.site, r.id)] = true; });
+  REC.sel = sel;
+  renderRecs();
+  flash('已选中全部 ' + all.length + ' 条记录', 2400, 'info');
+}
+
+async function deleteCharacterChats(avatar) {
+  var av = String(avatar || '');
+  if (!av) return 0;
+  var res = await fetch('/api/characters/chats', {
+    method: 'POST',
+    headers: jsonHeaders(),
+    body: JSON.stringify({ avatar_url: av, simple: true })
+  });
+  if (!res.ok) throw new Error('读取聊天列表失败 HTTP ' + res.status);
+  var list = await res.json();
+  if (!Array.isArray(list) || !list.length) return 0;
+  var n = 0;
+  for (var i = 0; i < list.length; i++) {
+    var cf = list[i] && list[i].file_name;
+    if (!cf) continue;
+    var r2 = await fetch('/api/chats/delete', {
+      method: 'POST',
+      headers: jsonHeaders(),
+      body: JSON.stringify({ chatfile: cf, avatar_url: av })
+    });
+    if (r2.ok) n++;
+    if (i % 5 === 0) await sleep(0);
+  }
+  return n;
+}
+
 async function deleteSelectedRecs() {
   if (UI.busy) return;
   var keys = recSelKeys();
@@ -4211,29 +4267,40 @@ async function deleteSelectedRecs() {
   var withCard = recs.filter(function (r) { return String(r.avatar || '').trim(); }).length;
   var v = await askChoice({
     title: '删除 ' + recs.length + ' 条记录',
-    detail: '其中 ' + withCard + ' 条绑定了角色库里的卡。可以只清台账，也可以连角色卡一起删（聊天记录保留）。',
+    detail: '其中 ' + withCard + ' 条绑定了角色库里的卡。选择要删除的范围（聊天=这张卡的所有聊天存档）：',
     buttons: [
       { label: '取消', value: null, kind: 'ghost' },
-      { label: '只删记录', value: 'rec' },
-      { label: '连角色卡一起删', value: 'both', kind: 'danger' }
+      { label: '只删扩展里的记录', value: 'rec' },
+      { label: '只删角色卡', value: 'card' },
+      { label: '只删本卡聊天记录', value: 'chats' },
+      { label: '删角色卡 + 聊天记录', value: 'cardchat', kind: 'danger' },
+      { label: '删角色卡 + 聊天记录 + 扩展记录', value: 'all', kind: 'danger' }
     ]
   });
   if (!v) return;
+  var delCard = (v === 'card' || v === 'cardchat' || v === 'all');
+  var delChats = (v === 'chats' || v === 'cardchat' || v === 'all');
+  var delRecFlag = (v === 'rec' || v === 'all');
   UI.busy = true;
-  var ok = 0, fail = 0;
+  var done = 0, fail = 0, chatN = 0;
   for (var i = 0; i < recs.length; i++) {
     var r = recs[i];
-    if (v === 'both' && String(r.avatar || '').trim()) {
+    var av = String(r.avatar || '').trim();
+    var bad = false;
+    if (av && delCard) {
       try {
-        await deleteCharacter(r.avatar, true);
-        dropCharFromCtx(r.avatar);
+        await deleteCharacter(av, !delChats); // keepChats=true → 不连聊天一起删
+        dropCharFromCtx(av);
       } catch (e) {
-        fail++;
+        bad = true;
         log('批量删卡失败', r.name, errMsg(e));
       }
     }
-    delRec(r.site, r.id);
-    ok++;
+    if (av && delChats && !delCard) {
+      try { chatN += await deleteCharacterChats(av); } catch (e2) { bad = true; log('批量删聊天失败', r.name, errMsg(e2)); }
+    }
+    if (delRecFlag) delRec(r.site, r.id);
+    if (bad) fail++; else done++;
     if (i % 10 === 0) await sleep(0);
   }
   UI.busy = false;
@@ -4241,7 +4308,10 @@ async function deleteSelectedRecs() {
   flushDB();
   invalidateLibrary();
   renderRecs();
-  flash('已删除 ' + ok + ' 条记录' + (fail ? ('，' + fail + ' 张角色卡没删掉（头像对不上或无权限）') : ''), 4200, fail ? 'error' : 'success');
+  var msg = '完成：处理 ' + done + ' 条';
+  if (chatN) msg += '，删聊天 ' + chatN + ' 个';
+  if (fail) msg += '，' + fail + ' 条出错（头像对不上或无权限）';
+  flash(msg, 4200, fail ? 'error' : 'success');
 }
 
 async function applyAllUpdates() {
@@ -4638,6 +4708,8 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
+
 
 
 

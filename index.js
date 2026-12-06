@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.3.0';
+var VERSION = '1.3.1';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -2520,6 +2520,10 @@ var BROWSE_HTML = [
   '      <div class="ch-field"><label>SoulAI 域名</label><input id="ch-c-soulaiHost" /></div>',
   '      <div class="ch-field"><label>SoulAI token（可空，填了能拿完整卡）</label><input id="ch-c-soulaiToken" type="password" /></div>',
   '      <div class="ch-field"><label>Chub.ai 网关域名</label><input id="ch-c-chubHost" /></div>',
+  '      <div class="ch-field"><label>扩展更新（不用手动删旧版）</label>',
+  '        <div class="ch-row"><button class="ch-btn" id="ch-selfupdate">检查并更新到最新版</button></div>',
+  '        <div class="ch-hint" id="ch-updateinfo"></div>',
+  '      </div>',
   '      <div class="ch-field"><label>请求通道</label><select id="ch-c-transport">',
   '        <option value="auto">自动（Tauri → 直连 → 中继）</option>',
   '        <option value="tauri">只用 Tauri 原生 HTTP</option>',
@@ -2752,6 +2756,7 @@ function buildUI() {
   $('ch-file').addEventListener('change', doImportFile);
   $('ch-clear').addEventListener('click', doClear);
   $('ch-save').addEventListener('click', doSaveSettings);
+  if ($('ch-selfupdate')) $('ch-selfupdate').addEventListener('click', runSelfUpdate);
 
   $('ch-source').value = cfg.source;
   $('ch-rec-pagesize').value = String(recPageSize());
@@ -3920,6 +3925,8 @@ function fillSettings() {
     var t = NET.transport === 'pending' ? '还没发过请求' : NET.transport;
     info.textContent = '记录 ' + recCount() + ' 条 · Tauri HTTP ' + (tauriAvailable() ? '可用' : '不可用') + ' · 上次通道：' + t;
   }
+  var uinfo = $('ch-updateinfo');
+  if (uinfo) uinfo.textContent = '当前 v' + VERSION + ' · ' + EXT_REPO;
 }
 
 function doSaveSettings() {
@@ -3942,6 +3949,88 @@ function doSaveSettings() {
   saveSettings();
   fillSettings();
   flash('设置已保存');
+}
+
+// ------------------------------- 自更新 ----------------------------------
+var EXT_REPO = 'https://github.com/SCNIE/card-harbor';
+var EXT_RAW = 'https://raw.githubusercontent.com/SCNIE/card-harbor/main/';
+
+// 安装器是匿名 git clone，私有仓库它拉不到；先探一下 raw 能不能读，能读才敢删旧的
+async function extRepoReadable() {
+  try {
+    var r = await fetch(EXT_RAW + 'manifest.json?t=' + Date.now(), { cache: 'no-store' });
+    return !!r.ok;
+  } catch (e) { return false; }
+}
+
+async function extApi(path, body) {
+  var out = { ok: false, status: 0, text: '' };
+  try {
+    var res = await fetch(path, { method: 'POST', headers: jsonHeaders(), body: JSON.stringify(body) });
+    out.status = res.status;
+    try { out.text = await res.text(); } catch (e) { out.text = ''; }
+    out.ok = res.ok;
+  } catch (e) {
+    out.error = errMsg(e);
+  }
+  return out;
+}
+
+async function runSelfUpdate() {
+  var btn = $('ch-selfupdate');
+  var box = $('ch-updateinfo');
+  function say2(s, bad) {
+    if (!box) return;
+    box.textContent = s;
+    box.className = 'ch-hint' + (bad ? ' ch-error' : '');
+  }
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
+  try {
+    say2('正在检查更新…');
+    var up = await extApi('/api/extensions/update', { extensionName: 'card-harbor', global: false });
+    if (!up.ok && up.status === 403) up = await extApi('/api/extensions/update', { extensionName: 'card-harbor', global: true });
+    if (up.ok) {
+      var j = null;
+      try { j = JSON.parse(up.text); } catch (e) { j = null; }
+      if (j && j.isUpToDate) { say2('已经是最新版（v' + VERSION + '）'); return; }
+      say2('已更新到 ' + ((j && j.shortCommitHash) || '最新版本') + '，刷新页面后生效');
+      return;
+    }
+    // 原生更新不可用（不是 git 目录 / 仓库私有）→ 先确认仓库可匿名读取，再删旧装新
+    var readable = await extRepoReadable();
+    if (!readable) {
+      say2('仓库现在是私有的，手机端无法匿名拉取。请先在 GitHub 把 SCNIE/card-harbor 临时改成 Public，再点一次这个按钮。', true);
+      return;
+    }
+    var yes = await askConfirm({
+      title: '自动删旧版并重装？',
+      detailHtml: '当前 v' + VERSION + '。会把扩展目录删掉再重新 clone 一次（导入台账和聊天记录存在浏览器 / 酒馆本地，不会丢）。',
+      okText: '删旧装新',
+      cancelText: '取消'
+    });
+    if (!yes) { say2('已取消'); return; }
+    say2('正在删除旧版本…');
+    var del = await extApi('/api/extensions/delete', { extensionName: 'card-harbor', global: false });
+    if (!del.ok && del.status === 403) del = await extApi('/api/extensions/delete', { extensionName: 'card-harbor', global: true });
+    if (!del.ok && del.status !== 404) {
+      say2('删除失败：' + (del.text || del.error || ('HTTP ' + del.status)), true);
+      return;
+    }
+    say2('正在安装最新版…');
+    var inst = await extApi('/api/extensions/install', { url: EXT_REPO, global: false, branch: 'main' });
+    if (!inst.ok && inst.status === 403) inst = await extApi('/api/extensions/install', { url: EXT_REPO, global: true, branch: 'main' });
+    if (!inst.ok) {
+      say2('安装失败：' + (inst.text || inst.error || ('HTTP ' + inst.status)) + '　旧目录已删除，请去扩展管理器手动装一次。', true);
+      return;
+    }
+    say2('安装完成，正在刷新页面…');
+    setTimeout(function () { try { location.reload(); } catch (e) { /* ignore */ } }, 700);
+  } catch (e) {
+    say2('更新失败：' + errMsg(e), true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 // ------------------------------- 挂载 -------------------------------------

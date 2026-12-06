@@ -1,5 +1,12 @@
 # 角色卡仓库 · Card Harbor
 
+## 1.3.1 更新（不用再手动删旧版）
+
+- **设置页新增「检查并更新到最新版」**：先调酒馆自己的 `/api/extensions/update`（git pull），不行再自动走「删旧装新」（`/api/extensions/delete` → `/api/extensions/install`），全程不用你手动去扩展管理器删目录，装完自动刷新页面。
+- **安全闸**：删旧之前先匿名探一次 `raw.githubusercontent.com` 上的 `manifest.json`；读不到（仓库私有）就只提示、不删除，避免把旧版本删掉后装不回来。
+- **manifest 打开 `auto_update: true`**：仓库可匿名访问时，酒馆启动会自动 git pull 一次，平时根本不用点更新。
+- 提醒：手机端安装器是匿名 clone，**仓库处于私有时无法更新**，更新窗口需要临时改 Public；改回私有后已装好的扩展照常能用。
+
 ## 1.3.0 更新（接入 Chub.ai）
 
 - **第三个来源：Chub.ai**，直接打公开网关 `gateway.chub.ai`：列表 `/search`（page / first / sort / search），详情 `/api/characters/{fullPath}?full=true`。

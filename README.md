@@ -1,5 +1,23 @@
 # 角色卡仓库 · Card Harbor
 
+## 1.5.0
+
+- 映射版本与扩展版本拆开：`MAP_VERSION` 按来源记录，只有 SoulAI / Chub 这次按新规则重导；蜜丝保持 1.4.14，不会因为扩展升级把 500+ 张蜜丝卡再写一遍。
+- 修 `postJson()` 的 `transport is not defined`：POST 返回非 JSON 时不再抛 `ReferenceError`，只按当前通道重试直连 POST，不再错误地发 GET。
+- Chub 列表 `updated` 改取 `lastActivityAt`（之前取 `createdAt`，按“最近更新”排序实际按创建时间）。
+- 头像下载补站点 `Referer`：Chub → `https://chub.ai/`，SoulAI → 站点根，蜜丝 → 当前 host；直连取不到再走图片代理。
+- 创建/更新后的校验不再只看“字段非空”：长 `description` / `first_mes` 被宿主截断、`character_book` 条目变少、`extensions` 丢失都会判失败，走删除重建兜底。
+- SoulAI：
+  - `first_mes` 不再用 `remark`（简介）顶替。源脚本 `to_ccv2()` 在没有任何开场白文本时就是空 `first_mes`；旧逻辑会把简介顶到开场白，和 `description` 里的「简介」段落重复。863 张源卡里只有 1 张完全没有 `greetingList` / `screen` / `message`，但兜底规则本身已经改回与源脚本一致。
+  - 世界书 `keys` 去重（同一条目重复 key 只留一次），不改 `constant` 与正文。
+  - `reviewRemark`、`chatMode`、`relatedVideos` 落到 `ext.soulai` 元数据，不混入正文。
+- Chub：
+  - 世界书条目行为字段补迁：`excludeRecursion`、`prevent_recursion`、`useProbability`、`weight` / `group_weight`、`role`、`group`、`vectorized`、`displayIndex`、`addMemo`、`characterFilter`。
+  - `related_lorebooks` 先写入 `ext.chub.relatedLorebooks`；公开网关取不到正文时，记录页显示「关联世界书 N 本未导入」，不再静默丢。
+  - `node.name` / `project_name`、`voice` / `voice_id`、`bound_preset`、`hasGallery` 和画廊 URL 存 `ext.chub`；卡名仍用 `definition.name`。
+  - 列表标签不再截 16 字（只影响展示，卡内标签早已全量）。
+- 文档修正：批量导入实际是默认 3 路并发（`importConcurrency` 可调 1–4），台账存 IndexedDB（小库镜像 localStorage）。
+
 ## 1.4.14
 
 - 世界书通用转换（SoulAI / Chub 共用）修三处：
@@ -190,7 +208,7 @@ tauritavern/data/default-user/extensions/card-harbor/
 
 关键词只有蜜丝支持服务端搜索；SoulAI 是拉一页后在本地按名称、简介、标签过滤。
 
-每张卡右下角的「导入」是单张导入；勾选多张后点底部「导入选中」是批量导入（逐张串行，避免把站点打崩）。
+每张卡右下角的「导入」是单张导入；勾选多张后点底部「导入选中」是批量导入（默认 3 路并发，设置里 `importConcurrency` 可调 1–4，避免把站点打崩）。
 
 ## 判重与更新
 
@@ -217,7 +235,7 @@ tauritavern/data/default-user/extensions/card-harbor/
 - 之前用别的方式导入的卡，也会被认出来，不会再重复导一遍；
 - 台账里只有来源记录、还没绑定头像的卡，会被自动绑定到库里那张卡上——之后检测到更新，就能直接更新它。
 
-台账存在 `localStorage` 的 `card-harbor.db.v1`，可以「导出记录」成 JSON 备份、「导入记录」合并回来。
+台账存在 **IndexedDB**（`card-harbor.db.v1` 同库名；小库仍镜像一份到 `localStorage` 方便回退），可以「导出记录」成 JSON 备份、「导入记录」合并回来。
 
 ## 请求通道（重要）
 
@@ -289,7 +307,7 @@ token 失效时接口返回 `code:102`，扩展会自动降级到匿名接口，
 ### 共同
 
 头像会下载下来转成 PNG 一起写进去（超过设定边长会等比缩放），所以换设备、断网都不会变成空白头像。
-两个站点的原始字段都留在 `extensions.missai` / `extensions.soulai` 里，映射错了也能从那里还原。
+三个站点的原始字段都留在 `extensions.missai` / `extensions.soulai` / `extensions.chub` 里，映射错了也能从那里还原。
 
 ## 已知限制
 
@@ -297,10 +315,10 @@ token 失效时接口返回 `code:102`，扩展会自动降级到匿名接口，
 - 蜜丝的正文里的配图在转纯文本时会丢；要保留视觉就打开「保留蜜丝展示页作为开场白」。
 - SoulAI 无 token 时字段有限（见上）。
 - 中继只做 GET，SoulAI 的 POST 走不了中继；如果连 Tauri HTTP 也没有、直连又被拦，那就只能等网络环境变化。
-- 记录存 `localStorage`，清浏览器数据会丢——重要的话先导出。
-- 批量导入是串行的，一张大约 1～3 秒（详情 + 头像 + 写库）。
+- 记录存 IndexedDB（小库镜像 localStorage），清浏览器数据会丢——重要的话先导出。
+- 批量导入默认 3 路并发（设置里可调 1–4），单张大约 1～3 秒（详情 + 头像 + 写库）。
 
-## 和两个 Python 项目的关系
+## 和 py-work 两个项目的关系
 
 | | Python 项目 | 本扩展 |
 |---|---|---|

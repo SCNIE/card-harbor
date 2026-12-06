@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.5.0';
+var VERSION = '1.6.0';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次没有改映射，保持 1.4.14；只有 SoulAI / Chub 需要按新规则重写。
 var MAP_VERSION = {
@@ -1916,6 +1916,66 @@ function sniffPng(buf) {
   return b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
 }
 
+// APNG 也是 PNG 头，但有些宿主/上传接口只接受普通单帧 PNG；
+// 动图头像先转成第一帧静态 PNG，避免“能读出图但建卡后被默认头像占位”。
+function isAnimatedPng(buf) {
+  if (!sniffPng(buf)) return false;
+  var bytes = new Uint8Array(buf);
+  var p = 8;
+  while (p + 8 <= bytes.length) {
+    var len = (bytes[p] << 24) | (bytes[p + 1] << 16) | (bytes[p + 2] << 8) | bytes[p + 3];
+    var type = String.fromCharCode(bytes[p + 4], bytes[p + 5], bytes[p + 6], bytes[p + 7]);
+    if (type === 'acTL') return true;
+    if (type === 'IEND') break;
+    p += 12 + len;
+  }
+  return false;
+}
+
+function dataUrlToBlob(dataUrl) {
+  var s = String(dataUrl || '');
+  var comma = s.indexOf(',');
+  if (comma < 0) return null;
+  try {
+    var bytes = base64Bytes(s.slice(comma + 1));
+    return bufToBlob(bytes, 'image/png');
+  } catch (e) { return null; }
+}
+
+function canvasToPngBlob(canvas) {
+  return new Promise(function (resolve) {
+    var done = false;
+    function finish(blob) {
+      if (done) return;
+      done = true;
+      resolve(blob || null);
+    }
+    try {
+      if (typeof canvas.toBlob === 'function') {
+        var timer = setTimeout(function () {
+          try { finish(dataUrlToBlob(canvas.toDataURL('image/png'))); } catch (e) { finish(null); }
+        }, 1200);
+        canvas.toBlob(function (b) {
+          clearTimeout(timer);
+          if (b) return finish(b);
+          try { finish(dataUrlToBlob(canvas.toDataURL('image/png'))); } catch (e) { finish(null); }
+        }, 'image/png');
+        return;
+      }
+      finish(dataUrlToBlob(canvas.toDataURL('image/png')));
+    } catch (e) { finish(null); }
+  });
+}
+
+function canvasToPngBlobSync(canvas) {
+  try {
+    var dataUrl = canvas.toDataURL('image/png');
+    return dataUrlToBlob(dataUrl);
+  } catch (e) {
+    return null;
+  }
+}
+
 function loadImageElement(blob) {
   return new Promise(function (resolve, reject) {
     var url = URL.createObjectURL(blob);
@@ -1927,9 +1987,11 @@ function loadImageElement(blob) {
 }
 
 async function toPngBlob(buf, maxSide) {
-  var mime = 'image/png';
-  var blob = buf instanceof Blob ? buf : bufToBlob(buf, mime);
-  if (sniffPng(buf instanceof Blob ? null : buf) && blob.size < 1200 * 1024) return blob;
+  var bytes = buf instanceof Blob ? await buf.arrayBuffer() : buf;
+  var srcMime = imageMime(bytes) || 'image/png';
+  var blob = buf instanceof Blob ? buf : bufToBlob(bytes, srcMime);
+  // 普通 PNG 且体积不大时直接原样上传；APNG 要转第一帧。
+  if (sniffPng(bytes) && !isAnimatedPng(bytes) && blob.size < 1200 * 1024) return blob;
   var limit = maxSide || cfg.avatarMax || 1024;
   try {
     var img = null;
@@ -1949,14 +2011,148 @@ async function toPngBlob(buf, maxSide) {
     var ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('没有 canvas');
     ctx.drawImage(img, 0, 0, cw, chh);
-    var out = await new Promise(function (resolve) {
-      canvas.toBlob(function (b) { resolve(b); }, 'image/png');
-    });
+    var out = await canvasToPngBlob(canvas);
     if (out) return out;
   } catch (e) {
-    warn('头像转 PNG 失败，按原样使用', e);
+    warn('头像转 PNG 失败', e);
   }
-  return blob;
+  // 普通 PNG 即使体积超过阈值，也仍然是合法 PNG，可以原样上传；
+  // 只有 GIF / 动 WebP / APNG / AVIF 不能冒充 PNG。
+  if (sniffPng(bytes) && !isAnimatedPng(bytes)) return blob;
+  // 不再把 GIF/WebP 原样当 PNG 返回：那会让建卡接口或 PNG 兜底把它当无效图，
+  // 最后变成酒馆默认头像。
+  return null;
+}
+
+function pngChunksOf(buf) {
+  var bytes = new Uint8Array(buf);
+  var out = [];
+  var p = 8;
+  if (bytes.length < 8 || !sniffPng(bytes)) return out;
+  while (p + 8 <= bytes.length) {
+    var len = (bytes[p] << 24) | (bytes[p + 1] << 16) | (bytes[p + 2] << 8) | bytes[p + 3];
+    var type = String.fromCharCode(bytes[p + 4], bytes[p + 5], bytes[p + 6], bytes[p + 7]);
+    var dataEnd = p + 8 + len;
+    if (dataEnd + 4 > bytes.length) break;
+    out.push({ type: type, data: bytes.subarray(p + 8, dataEnd) });
+    p = dataEnd + 4;
+    if (type === 'IEND') break;
+  }
+  return out;
+}
+
+function buildApng(frames, width, height, repeat) {
+  if (!frames || !frames.length) return null;
+  var sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  var ihdr = frames[0].ihdr;
+  if (!ihdr || ihdr.length !== 13) return null;
+  var acTL = new Uint8Array(8);
+  var acDv = new DataView(acTL.buffer);
+  acDv.setUint32(0, frames.length);
+  var plays = isFinite(repeat) ? Math.max(0, Math.min(65535, Math.round(repeat))) : 0;
+  acDv.setUint32(4, plays);
+  var out = [sig, makeChunk('IHDR', ihdr), makeChunk('acTL', acTL)];
+  var seq = 0;
+  for (var i = 0; i < frames.length; i++) {
+    var f = frames[i];
+    var fc = new Uint8Array(26);
+    var dv = new DataView(fc.buffer);
+    dv.setUint32(0, seq++);
+    dv.setUint32(4, width);
+    dv.setUint32(8, height);
+    dv.setUint32(12, 0);
+    dv.setUint32(16, 0);
+    var delay = Math.max(1, Math.min(65535, Math.round((f.delay || 100) / 10) * 10));
+    dv.setUint16(20, delay);
+    dv.setUint16(22, 1000);
+    fc[24] = 0; // dispose_op: none
+    fc[25] = 0; // blend_op: source
+    out.push(makeChunk('fcTL', fc));
+    if (i === 0) {
+      for (var j = 0; j < f.idats.length; j++) out.push(makeChunk('IDAT', f.idats[j]));
+    } else {
+      for (var k = 0; k < f.idats.length; k++) {
+        var fd = new Uint8Array(4 + f.idats[k].length);
+        new DataView(fd.buffer).setUint32(0, seq++);
+        fd.set(f.idats[k], 4);
+        out.push(makeChunk('fdAT', fd));
+      }
+    }
+  }
+  out.push(makeChunk('IEND', new Uint8Array(0)));
+  var total = 0;
+  out.forEach(function (part) { total += part.length; });
+  var merged = new Uint8Array(total);
+  var at = 0;
+  out.forEach(function (part) { merged.set(part, at); at += part.length; });
+  return new Blob([merged], { type: 'image/png' });
+}
+
+async function encodeApngFromAnimation(buf, maxSide) {
+  if (typeof ImageDecoder !== 'function') return null;
+  var bytes = buf instanceof Blob ? await buf.arrayBuffer() : buf;
+  var mime = imageMime(bytes);
+  if (!mime) return null;
+  if (isAnimatedPng(bytes)) return bufToBlob(bytes, 'image/png');
+  if (mime !== 'image/gif' && mime !== 'image/webp' && mime !== 'image/avif') return null;
+  var decoder = null;
+  try {
+    decoder = new ImageDecoder({ data: bytes, type: mime, preferAnimation: true });
+    await decoder.tracks.ready;
+    var track = decoder.tracks.selectedTrack;
+    if (!track || !track.frameCount || track.frameCount < 2 || !isFinite(track.frameCount)) return null;
+    var count = Math.min(240, track.frameCount);
+    var first = await decoder.decode({ frameIndex: 0 });
+    var fw = first.image.displayWidth || first.image.codedWidth;
+    var fh = first.image.displayHeight || first.image.codedHeight;
+    if (!fw || !fh) { first.image.close(); return null; }
+    var limit = maxSide || cfg.avatarMax || 1024;
+    var scale = Math.min(1, limit / Math.max(fw, fh));
+    var width = Math.max(1, Math.round(fw * scale));
+    var height = Math.max(1, Math.round(fh * scale));
+    var canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) { first.image.close(); return null; }
+    var frames = [];
+    var repeat = track.repetitionCount;
+    for (var i = 0; i < count; i++) {
+      var frame = i === 0 ? first : await decoder.decode({ frameIndex: i });
+      var image = frame.image;
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(image, 0, 0, width, height);
+      var us = image.duration || 100000;
+      image.close();
+      var pngBlob = canvasToPngBlobSync(canvas);
+      if (!pngBlob) return null;
+      var pngBytes = await pngBlob.arrayBuffer();
+      var chunks = pngChunksOf(pngBytes);
+      var ihdr = null;
+      var idats = [];
+      chunks.forEach(function (c) {
+        if (c.type === 'IHDR') ihdr = c.data;
+        else if (c.type === 'IDAT') idats.push(c.data);
+      });
+      if (!ihdr || !idats.length) return null;
+      frames.push({ ihdr: ihdr, idats: idats, delay: Math.max(10, Math.round(us / 1000)) });
+    }
+    return buildApng(frames, width, height, repeat);
+  } catch (e) {
+    warn('头像动图转 APNG 失败', e);
+    return null;
+  } finally {
+    try { if (decoder) decoder.close(); } catch (e2) { /* ignore */ }
+  }
+}
+
+async function toAnimatedPngBlob(buf, maxSide) {
+  try {
+    return await encodeApngFromAnimation(buf, maxSide);
+  } catch (e) {
+    warn('头像动图预编码失败', e);
+    return null;
+  }
 }
 
 // ---------------------------- 图片字节（带回退） ---------------------------
@@ -1974,23 +2170,44 @@ function imageMime(buf) {
   if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
       b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return 'image/webp';
   if (b[0] === 0x42 && b[1] === 0x4D) return 'image/bmp';
+  if (b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70 &&
+      b[8] === 0x61 && b[9] === 0x76 && b[10] === 0x69 &&
+      (b[11] === 0x66 || b[11] === 0x73)) return 'image/avif';
   return '';
 }
 
-function proxyImageUrl(url, w) {
+function proxyImageUrl(url, w, output) {
   if (!url) return '';
-  return IMG_PROXY + encodeURIComponent(url) + '&w=' + (w || 512) + '&output=webp&n=-1';
+  return IMG_PROXY + encodeURIComponent(url) + '&w=' + (w || 512) + '&output=' + (output || 'webp') + '&n=-1';
 }
 
-async function getImageBytes(url, maxSide, headers) {
+async function getImageBytes(url, maxSide, headers, output) {
   var buf = null;
   try { buf = await getBinary(url, headers || { 'Accept': 'image/*,*/*' }); } catch (e) { buf = null; }
   if (buf && imageMime(buf)) return buf;
   // 代理只接受原图 URL，不能把站点的 Referer 一起带过去。
   try {
-    var buf2 = await getBinary(proxyImageUrl(url, maxSide || 1024), { 'Accept': 'image/*,*/*' });
+    var buf2 = await getBinary(proxyImageUrl(url, maxSide || 1024, output), { 'Accept': 'image/*,*/*' });
     if (buf2 && imageMime(buf2)) return buf2;
   } catch (e2) { /* ignore */ }
+  return null;
+}
+
+async function blobIsStaticPng(blob) {
+  if (!blob) return false;
+  try {
+    var bytes = await blob.arrayBuffer();
+    return sniffPng(bytes) && !isAnimatedPng(bytes);
+  } catch (e) { return false; }
+}
+
+async function ensureAvatarPng(blob) {
+  if (!blob) return null;
+  if (await blobIsStaticPng(blob)) return blob;
+  try {
+    var png = await toPngBlob(await blob.arrayBuffer(), cfg.avatarMax);
+    if (png && await blobIsStaticPng(png)) return png;
+  } catch (e) { /* ignore */ }
   return null;
 }
 
@@ -2035,15 +2252,38 @@ async function fetchAvatar(url, referer) {
   var headers = { 'Accept': 'image/*,*/*' };
   if (referer) headers.Referer = referer;
   var buf = await getImageBytes(url, cfg.avatarMax, headers);
-  if (!buf) {
-    warn('头像取图失败（直连与图片代理都没拿到图）', url);
-    return null;
+  var blob = null;
+  var animated = null;
+  if (buf) {
+    try { blob = await toPngBlob(buf, cfg.avatarMax); } catch (e) { blob = null; }
+    try { animated = await toAnimatedPngBlob(buf, cfg.avatarMax); } catch (e2) { animated = null; }
   }
+  if (blob && await blobIsStaticPng(blob)) {
+    if (animated) blob.__apng = animated;
+    return blob;
+  }
+
+  // 动图（GIF / 动 WebP / APNG）在部分 WebView 里解不出第一帧时，
+  // 让图片代理直接吐一张单帧 PNG，再走同一条 PNG 校验。
   try {
-    return await toPngBlob(buf, cfg.avatarMax);
-  } catch (e) {
-    return bufToBlob(buf, imageMime(buf) || 'image/png');
+    var pngBuf = await getBinary(proxyImageUrl(url, cfg.avatarMax, 'png'), { 'Accept': 'image/png,image/*' });
+    if (pngBuf && imageMime(pngBuf) === 'image/png') {
+      var pngBlob = await toPngBlob(pngBuf, cfg.avatarMax);
+      if (pngBlob && await blobIsStaticPng(pngBlob)) {
+        if (animated) pngBlob.__apng = animated;
+        return pngBlob;
+      }
+    }
+  } catch (e3) { /* ignore */ }
+
+  // 静态 PNG 实在拿不到，但动图本身已经能读：直接把 APNG 交给 APNG 导入路径。
+  if (animated) {
+    animated.__apng = animated;
+    return animated;
   }
+
+  warn('头像最终不是静态 PNG，跳过头像上传', url, buf && imageMime(buf));
+  return null;
 }
 
 // ------------------------------- 酒馆角色接口 -----------------------------
@@ -2581,6 +2821,7 @@ function formBodyOf(card) {
 
 async function createCharacter(card, avatarBlob) {
   var fd = formBodyOf(card);
+  avatarBlob = await ensureAvatarPng(avatarBlob);
   if (avatarBlob) fd.append('avatar', avatarBlob, 'avatar.png');
   var res = await fetch('/api/characters/create', { method: 'POST', headers: formHeaders(), body: fd });
   if (!res.ok) throw new Error('创建失败 HTTP ' + res.status);
@@ -2591,6 +2832,7 @@ async function createCharacter(card, avatarBlob) {
 async function editCharacter(card, avatarBlob, avatarUrl, oldChar) {
   var fd = formBodyOf(card);
   fd.append('avatar_url', avatarUrl);
+  avatarBlob = await ensureAvatarPng(avatarBlob);
   // chat / create_date 在角色对象顶层（ST 的识别契约），不在 data 里；
   // 不传回去的话编辑接口会把它们写空 → 聊天记录就断了
   var old = oldChar || {};
@@ -2719,8 +2961,9 @@ function embedCardInPng(pngBuf, card) {
   return out.buffer;
 }
 
-async function importPngFallback(card, avatarBlob) {
-  var pngBuf = avatarBlob ? await avatarBlob.arrayBuffer() : null;
+async function importPngFallback(card, avatarBlob, animatedBlob) {
+  var pngBlob = animatedBlob || await ensureAvatarPng(avatarBlob);
+  var pngBuf = pngBlob ? await pngBlob.arrayBuffer() : null;
   var merged = embedCardInPng(pngBuf, card);
   var blob = new Blob([merged], { type: 'image/png' });
   var fd = new FormData();
@@ -3035,51 +3278,82 @@ async function resolveAvatarByName(name) {
   return null;
 }
 
+async function finishCreatedAvatar(avatar, card) {
+  if (avatar) {
+    registerCharCache(avatar, card);
+    await syncCtxChar(avatar, card);
+  }
+  return avatar;
+}
+
 async function createWithFallback(card, avatarBlob) {
   var avatar = null;
   var viaPng = false;
-  try {
-    avatar = normalizeAvatar(await createCharacter(card, avatarBlob));
-  } catch (e) {
-    warn('创建接口不可用，改用 PNG 内嵌导入', e);
-    viaPng = true;
+  var animated = avatarBlob && avatarBlob.__apng;
+
+  // 动图优先走 PNG 卡导入：create/edit 会在 Rust 端把多帧重新编码成单帧 PNG，
+  // 只有 /api/characters/import 是 chunk 级重写，能保留 APNG 的 acTL/fcTL/fdAT。
+  if (animated) {
+    try {
+      avatar = normalizeAvatar(await importPngFallback(card, avatarBlob, animated));
+      if (!avatar) avatar = await resolveAvatarByName(card.data.name);
+      if (avatar) {
+        var va = await verifyCreated(avatar, card);
+        if (va.ok || va.skipped) return finishCreatedAvatar(avatar, card);
+        if (va.problems && va.problems.indexOf('notfound') >= 0) {
+          var byName = await resolveAvatarByName(card.data.name);
+          if (byName) return finishCreatedAvatar(byName, card);
+        }
+        warn('APNG 导入结果校验失败（' + ((va.problems || []).join(',') || 'unknown') + '），改用静态建卡');
+        try { await deleteCharacter(avatar, true); } catch (e2) { warn('清理 APNG 半成品失败', e2); }
+        avatar = null;
+      }
+    } catch (e) {
+      warn('APNG 导入失败，改用静态建卡', e);
+      avatar = null;
+    }
+  }
+
+  if (!avatar) {
+    try {
+      avatar = normalizeAvatar(await createCharacter(card, avatarBlob));
+    } catch (e2) {
+      warn('创建接口不可用，改用 PNG 内嵌导入', e2);
+      viaPng = true;
+    }
   }
   if (avatar && !viaPng) {
     var v = await verifyCreated(avatar, card);
     if (!v.ok && v.problems.indexOf('notfound') >= 0) {
       // 建卡成功了但宿主回的文件名对不上（或干脆没这文件）：先按卡名在角色列表里找回，
       // 找得到就不删卡，只把 avatar 换成正确的那张
-      var byName = await resolveAvatarByName(card.data.name);
-      if (byName) {
-        warn('建卡接口回的 avatar 无效（' + avatar + '），按卡名找回 ' + byName);
-        avatar = byName;
+      var byName2 = await resolveAvatarByName(card.data.name);
+      if (byName2) {
+        warn('建卡接口回的 avatar 无效（' + avatar + '），按卡名找回 ' + byName2);
+        avatar = byName2;
       } else {
         avatar = null;
         viaPng = true;
       }
     } else if (!v.ok) {
       warn('建卡结果校验失败（' + v.problems.join(',') + '），删掉改用 PNG 内嵌导入');
-      try { await deleteCharacter(avatar, true); } catch (e2) { warn('清理半成品失败', e2); }
+      try { await deleteCharacter(avatar, true); } catch (e3) { warn('清理半成品失败', e3); }
       avatar = null;
       viaPng = true;
     }
   }
   if (!avatar) {
     try {
-      avatar = normalizeAvatar(await importPngFallback(card, avatarBlob));
-    } catch (e3) {
-      throw new Error('导入失败：' + errMsg(e3));
+      avatar = normalizeAvatar(await importPngFallback(card, avatarBlob, animated));
+    } catch (e4) {
+      throw new Error('导入失败：' + errMsg(e4));
     }
   }
   if (!avatar) {
     // 兜底：宿主没回文件名时，按卡名在前端角色列表里找一次（只刷一次列表，不整库枚举）
     avatar = await resolveAvatarByName(card.data.name);
   }
-  if (avatar) {
-    registerCharCache(avatar, card);
-    await syncCtxChar(avatar, card);
-  }
-  return avatar;
+  return finishCreatedAvatar(avatar, card);
 }
 
 async function updateExisting(rec, card, avatarBlob) {
@@ -3089,6 +3363,9 @@ async function updateExisting(rec, card, avatarBlob) {
     return { mode: 'recreate' };
   }
   try {
+    if (avatarBlob && avatarBlob.__apng) {
+      throw new Error('动图头像需保留动画，改走 APNG 导入重建');
+    }
     await editCharacter(card, avatarBlob, rec.avatar, oldChar);
     invalidateLibrary();
     // 不整库重拉：单读这一张，把前端列表里那一项换成宿主返回的完整对象

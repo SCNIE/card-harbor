@@ -1,5 +1,27 @@
 # 角色卡仓库 · Card Harbor
 
+## 1.6.0
+
+- 动图头像改为尽量保留动画：GIF / 动 WebP / 动 AVIF / APNG 会转成 APNG，再用 `/api/characters/import` 的 PNG 内嵌卡路径导入。
+  - 原因：`/api/characters/create` 和 `/api/characters/edit` 会在 Rust 端用 `image` 重新编码头像，APNG/GIF 的多帧会变成单帧；只有 `/api/characters/import` 是 chunk 级替换 `chara` / `ccv3`，能保留 `acTL` / `fcTL` / `fdAT`。
+  - `fetchAvatar()` 同时准备静态 PNG 和 APNG：静态 PNG 失败时可直接把 APNG 交给导入路径；静态 PNG 正常时把 APNG 挂在 `__apng` 上。
+  - `createWithFallback()` 检测到动图优先走 APNG 导入；校验失败才回退静态建卡。
+  - `updateExisting()` 对动图跳过 `editCharacter()`，直接删除重建，避免编辑接口把动画压成单帧。
+  - `ImageDecoder` 不可用、帧数不足 2、或 APNG 编码失败时，仍回退 1.5.1 的静态首帧方案，不会让头像变成酒馆默认图。
+- 限制：
+  - 角色列表缩略图可能仍是静态首帧；聊天页直接读取 `/characters/<name>.png` 时才会播放 APNG。
+  - 已经有卡需要重新导入或强制重导才会换成 APNG；普通“检查更新”在映射版本未变时会跳过。
+  - APNG 文件会比静态图大；当前最多取 240 帧，并按 `avatarMax` 缩放。
+
+## 1.5.1
+
+- 修动图头像导入失败：GIF / 动 WebP / APNG / AVIF 不再原样当 `avatar.png` 上传。
+  - `toPngBlob()` 现在区分普通 PNG 和 APNG；APNG 以及 GIF / 动 WebP / AVIF 都先取第一帧转成静态 PNG。
+  - `canvas.toBlob()` 失败或返回空时，用 `canvas.toDataURL('image/png')` 再转 Blob，避免 Tauri WebView 下直接返回原图。
+  - 转换仍失败时，让 `wsrv.nl` 以 `output=png` 重新取一张单帧 PNG，再走同一套校验。
+  - 上传前强制校验字节头必须是静态 PNG；不是就不再冒充 `avatar.png`，避免建卡接口或 PNG 内嵌兜底把它变成酒馆默认头像。
+  - 新增 AVIF 字节头识别，覆盖 `avif` / `avis`。
+
 ## 1.5.0
 
 - 映射版本与扩展版本拆开：`MAP_VERSION` 按来源记录，只有 SoulAI / Chub 这次按新规则重导；蜜丝保持 1.4.14，不会因为扩展升级把 500+ 张蜜丝卡再写一遍。

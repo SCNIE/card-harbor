@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.4.1';
+var VERSION = '1.4.2';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -43,6 +43,7 @@ var DEFAULTS = {
   recSort: 'updated',
   importConcurrency: 3,
   thumbProxy: true,
+  skipConfirm: true,
   uiMode: 'settings'
 };
 
@@ -2706,6 +2707,8 @@ var BROWSE_HTML = [
   '        <option value="relay">只用中继（仅 GET）</option>',
   '      </select></div>',
   '      <div class="ch-field"><label>中继前缀（蜜丝AI 直连被 CORS 挡时用）</label><input id="ch-c-relayPrefix" placeholder="https://你的反代/?url=" /></div>',
+  '      <div class="ch-field ch-field-inline"><label>导入不再二次确认（点了就导）</label><input type="checkbox" id="ch-c-skipConfirm" /></div>',
+  '      <div class="ch-field ch-field-inline"><label>列表封面走小图代理（省流量、手机更顺）</label><input type="checkbox" id="ch-c-thumbProxy" /></div>',
   '      <div class="ch-field ch-field-inline"><label>保留蜜丝展示页作为开场白</label><input type="checkbox" id="ch-c-keepPanel" /></div>',
   '      <div class="ch-field ch-field-inline"><label>开场白取自正文时精简 description（省 token）</label><input type="checkbox" id="ch-c-trimDesc" /></div>',
   '      <div class="ch-field ch-field-inline"><label>导入角色书（世界书）</label><input type="checkbox" id="ch-c-withBook" /></div>',
@@ -3387,14 +3390,16 @@ function refreshRowBadge(key) {
 
 async function importerOne(it) {
   if (UI.busy) return;
-  var yes = await askConfirm({
-    title: '确认导入这张卡？',
-    detailHtml: '《' + esc(it.name) + '》' + (it.author ? ('　· ' + esc(it.author)) : '')
-      + '<br>库里已有同一张卡时会自动跳过，不会重复写入。',
-    okText: '导入',
-    cancelText: '取消'
-  });
-  if (!yes) return;
+  if (cfg.skipConfirm !== true) {
+    var yes = await askConfirm({
+      title: '确认导入这张卡？',
+      detailHtml: '《' + esc(it.name) + '》' + (it.author ? ('　· ' + esc(it.author)) : '')
+        + '<br>库里已有同一张卡时会自动跳过，不会重复写入。',
+      okText: '导入',
+      cancelText: '取消'
+    });
+    if (!yes) return;
+  }
   UI.busy = true;
   var key = itemKey(it);
   UI.status[key] = { kind: 'busy', text: '导入中…' };
@@ -3426,13 +3431,15 @@ async function importSelection() {
   if (!items.length) { flash('选中的卡片已不在列表里，请重新勾选', 2800, 'warn'); return; }
   var names = items.slice(0, 5).map(function (x) { return '《' + esc(x.name) + '》'; }).join('、');
   if (items.length > 5) names += '　等 ' + items.length + ' 张';
-  var yesAll = await askConfirm({
-    title: '确认导入 ' + items.length + ' 张卡？',
-    detailHtml: names + '<br>库里已有同一张卡时会自动跳过，不会重复写入。',
-    okText: '导入 ' + items.length + ' 张',
-    cancelText: '再看看'
-  });
-  if (!yesAll) return;
+  if (cfg.skipConfirm !== true) {
+    var yesAll = await askConfirm({
+      title: '确认导入 ' + items.length + ' 张卡？',
+      detailHtml: names + '<br>库里已有同一张卡时会自动跳过，不会重复写入。',
+      okText: '导入 ' + items.length + ' 张',
+      cancelText: '再看看'
+    });
+    if (!yesAll) return;
+  }
   var total = items.length;
   UI.busy = true;
   setImportBtnBusy(true, '导入中…');
@@ -4218,6 +4225,8 @@ function fillSettings() {
   set('ch-c-chubHost', cfg.chubHost);
   set('ch-c-transport', cfg.transport);
   set('ch-c-relayPrefix', cfg.relayPrefix);
+  setChk('ch-c-skipConfirm', cfg.skipConfirm !== false);
+  setChk('ch-c-thumbProxy', cfg.thumbProxy !== false);
   setChk('ch-c-keepPanel', cfg.keepPanel);
   setChk('ch-c-trimDesc', cfg.trimDesc !== false);
   setChk('ch-c-withBook', cfg.withBook);
@@ -4244,6 +4253,8 @@ function doSaveSettings() {
   cfg.chubHost = String(val('ch-c-chubHost') || 'gateway.chub.ai').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   cfg.transport = val('ch-c-transport') || 'auto';
   cfg.relayPrefix = String(val('ch-c-relayPrefix') || '').trim();
+  cfg.skipConfirm = chk('ch-c-skipConfirm');
+  cfg.thumbProxy = chk('ch-c-thumbProxy');
   cfg.keepPanel = chk('ch-c-keepPanel');
   cfg.trimDesc = chk('ch-c-trimDesc');
   cfg.withBook = chk('ch-c-withBook');
@@ -4377,6 +4388,7 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
 
 
 

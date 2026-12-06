@@ -1367,21 +1367,7 @@ function mapMissai(ch) {
   var book = null;
   if (cfg.withBook && Array.isArray(wb) && wb.length) book = buildBook(wb, name, '蜜丝AI');
 
-  var ext = {
-    missai: {
-      characterID: ch.characterID || '',
-      url: 'https://' + String(cfg.missaiHost || 'missai.space') + '/profile?id=' + encodeURIComponent(ch.characterID || ''),
-      avatarURL: ch.avatarURL || '',
-      authorName: creator,
-      genderOrientation: ch.genderOrientation || '',
-      viewCount: ch.viewCount,
-      publishedAt: ch.publishedAt || '',
-      updatedAt: ch.UpdatedAt || ch.updatedAt || '',
-      checksum: ch.checksum || '',
-      firstMesSource: source,
-      convertedBy: 'card-harbor ' + VERSION
-    }
-  };
+  var ext = {};
 
   var card = {
     spec: 'chara_card_v2',
@@ -5366,10 +5352,6 @@ function boot() {
   setTimeout(function () { resumeJob().catch(function () {}); }, 3600);
 }
 
-if (window.__CARD_HARBOR_TEST__) {
-  window.__cardHarborTest = { mapMissai: mapMissai, mapChub: mapChub, initCfg: function () { if (!cfg) cfg = Object.assign({}, DEFAULTS); } };
-}
-
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', boot);
 } else {
@@ -5378,6 +5360,9 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
+
+
 
 
 

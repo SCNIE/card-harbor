@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.0.0';
+var VERSION = '1.2.0';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -35,6 +35,7 @@ var DEFAULTS = {
   autoCheckOnOpen: false,
   autoUpdate: false,
   pageSize: 20,
+  browsePageSize: 50,
   timeout: 25,
   avatarMax: 1024,
   recPageSize: 50,
@@ -138,6 +139,8 @@ function ensureSettings() {
   saved.avatarMax = clamp(saved.avatarMax, 256, 2048);
   if ([50, 100, 200].indexOf(Number(saved.recPageSize)) < 0) saved.recPageSize = 50;
   saved.recPageSize = Number(saved.recPageSize);
+  if ([50, 100, 200].indexOf(Number(saved.browsePageSize)) < 0) saved.browsePageSize = 50;
+  saved.browsePageSize = Number(saved.browsePageSize);
   if (['updated', 'imported', 'importeddesc', 'alpha', 'alphadesc', 'fav', 'used', 'random']
     .indexOf(String(saved.recSort)) < 0) saved.recSort = 'updated';
   if (['auto', 'tauri', 'direct', 'relay'].indexOf(saved.transport) < 0) saved.transport = 'auto';
@@ -531,9 +534,9 @@ var missai = {
       'Accept-Language': 'zh-CN,zh;q=0.9'
     };
   },
-  listUrl: function (kind, page, keyword) {
+  listUrl: function (kind, page, keyword, size) {
     var base = this.base();
-    var ps = cfg.pageSize;
+    var ps = Number(size) || cfg.pageSize;
     var q = 'page=' + page + '&pageSize=' + ps;
     var kw = String(keyword || '').trim();
     // 有搜索词时统一走作品库接口：只有它认 keyword（标题、简介、标签都能命中），
@@ -561,8 +564,9 @@ var missai = {
     if (kind === 'budget') return base + '/api/gva/narratium/budgetFriendly/list?' + q;
     return base + '/api/gva/narratium/works/public?sortBy=latest&' + q;
   },
-  list: async function (kind, page, keyword) {
-    var url = this.listUrl(kind, page, keyword);
+  list: async function (kind, page, keyword, size) {
+    var url = this.listUrl(kind, page, keyword, size);
+    var ps = Number(size) || cfg.pageSize;
     var r = await getJson(url, this.headers());
     if (!r.ok) return { ok: false, error: r.error };
     var j = r.data || {};
@@ -575,7 +579,7 @@ var missai = {
     return {
       ok: true,
       total: total,
-      hasMore: kind === 'showcase' ? false : (total ? page * cfg.pageSize < total : list.length >= cfg.pageSize),
+      hasMore: kind === 'showcase' ? false : (total ? page * ps < total : list.length >= ps),
       items: list.map(this.normalizeItem, this).filter(Boolean),
       transport: r.transport
     };
@@ -640,8 +644,8 @@ var soulai = {
     if (token) h.token = token;
     return h;
   },
-  listBody: function (kind, page, keyword) {
-    var payload = { page: page, pageSize: cfg.pageSize };
+  listBody: function (kind, page, keyword, size) {
+    var payload = { page: page, pageSize: Number(size) || cfg.pageSize };
     if (kind === 'hall') payload.roleType = 1;
     if (kind === 'newest') payload.roleType = 1;
     if (kind === 'cherry') { payload.roleType = 1; payload.cherryPick = 1; }
@@ -654,9 +658,10 @@ var soulai = {
     if (kind === 'recommend') return '/chat/role/latestRecommended';
     return '/chat/role/hall/list';
   },
-  list: async function (kind, page, keyword) {
+  list: async function (kind, page, keyword, size) {
     var url = this.base() + this.listPath(kind);
-    var r = await postJson(url, this.listBody(kind, page, keyword), this.headers());
+    var ps = Number(size) || cfg.pageSize;
+    var r = await postJson(url, this.listBody(kind, page, keyword, size), this.headers());
     if (!r.ok) return { ok: false, error: r.error };
     var j = r.data || {};
     if (j.code !== 1 && j.code !== 0) {
@@ -678,7 +683,7 @@ var soulai = {
       ok: true,
       total: total,
       hasMore: kind === 'today' || kind === 'recommend' ? false
-        : (total ? page * cfg.pageSize < total : list.length >= cfg.pageSize),
+        : (total ? page * ps < total : list.length >= ps),
       items: items,
       transport: r.transport
     };
@@ -1696,6 +1701,30 @@ async function library(force) {
 
 function invalidateLibrary() {
   LIB_CACHE.at = 0;
+  LIB_CACHE.chars = null;
+  LIB_CACHE.index = null;
+}
+
+// 只在需要时单独取一张卡的完整内容（编辑、删除确认），不参与列表渲染。
+async function fetchCharacterFull(avatar) {
+  var av = String(avatar || '');
+  if (!av) return null;
+  try {
+    var res = await fetch('/api/characters/get', {
+      method: 'POST',
+      headers: jsonHeaders(),
+      body: JSON.stringify({ avatar_url: av })
+    });
+    if (res.ok) {
+      var j = await res.json();
+      var c = (j && j.character) ? j.character : ((j && j.data && (j.data.name || j.data.data)) ? j.data : j);
+      if (c && (c.name || c.data)) return c;
+    }
+  } catch (e) { /* 退回前端列表 */ }
+  try {
+    var chars = await listCharacters();
+    return findCharByAvatar(chars, av);
+  } catch (e) { return null; }
 }
 
 async function resolveDup(item, card) {
@@ -1868,6 +1897,9 @@ function recFromMapped(item, mapped, avatar, extra) {
     avatar: avatar || '',
     chars: (d.tags || []).length,
     hasBook: !!d.character_book,
+    // 列表渲染只读这里的快照，不去碰角色卡本体（卡多时不卡顿）
+    tags: (d.tags || []).slice(0, 8).map(function (t) { return String(t); }),
+    desc: clip(String(d.description || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160),
     at: Date.now(),
     updatedAt: Date.now()
   };
@@ -1994,11 +2026,23 @@ async function scanLibrary(onProgress) {
       db.items[key] = {
         site: 'local', id: c.avatar || name, name: name,
         avatar: c.avatar || '', fpMain: fpMain, fpFull: fpFull, hash: fpFull,
-        at: Date.now(), updatedAt: Date.now(), chars: (d.tags || []).length
+        at: Date.now(), updatedAt: Date.now(), chars: (d.tags || []).length,
+        tags: (d.tags || []).slice(0, 8).map(function (t) { return String(t); }),
+        desc: clip(String(desc).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160)
       };
       added++;
+    } else {
+      // 老记录也可能没有快照：扫描时顺手补齐，列表就不必再去读卡
+      var old = db.items[key];
+      old.tags = (d.tags || []).slice(0, 8).map(function (t) { return String(t); });
+      old.desc = clip(String(desc).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160);
     }
     var hit = byFp[fpFull];
+    if (hit) {
+      // 站点记录也同步一份快照，供列表搜索与展示
+      hit.tags = (d.tags || []).slice(0, 8).map(function (t) { return String(t); });
+      hit.desc = clip(String(desc).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160);
+    }
     if (hit && !hit.avatar) {
       hit.avatar = c.avatar || '';
       bound++;
@@ -2088,10 +2132,12 @@ var UI = {
   items: [],
   itemMap: {},
   page: 0,
+  total: 0,
   kind: '',
   keyword: '',
   loading: false,
   hasMore: false,
+  searchMode: false,
   selected: {},
   status: {},
   busy: false,
@@ -2218,13 +2264,20 @@ var BROWSE_HTML = [
   '      <div class="ch-row">',
   '        <select id="ch-source"><option value="missai">蜜丝AI</option><option value="soulai">SoulAI</option></select>',
   '        <select id="ch-kind"></select>',
+  '        <select id="ch-browse-pagesize">',
+  '          <option value="50">每页 50</option>',
+  '          <option value="100">每页 100</option>',
+  '          <option value="200">每页 200</option>',
+  '        </select>',
   '      </div>',
   '      <div class="ch-row">',
   '        <input id="ch-keyword" type="search" placeholder="搜标题 / 正文 / 标签，一两个字也行" />',
   '        <button class="ch-btn" id="ch-search">搜索</button>',
   '      </div>',
   '      <div class="ch-status" id="ch-browse-status"></div>',
+  '      <div class="ch-pager" id="ch-pager-top"></div>',
   '      <div class="ch-list" id="ch-list"></div>',
+  '      <div class="ch-pager" id="ch-pager-bottom"></div>',
   '      <div class="ch-more"><button class="ch-btn ch-btn-ghost" id="ch-loadmore" hidden>加载更多</button></div>',
   '    </section>',
   '    <section class="ch-pane" id="ch-pane-recs" hidden>',
@@ -2254,6 +2307,7 @@ var BROWSE_HTML = [
   '        <button class="ch-btn ch-btn-primary" id="ch-update-all" hidden>应用全部更新</button>',
   '      </div>',
   '      <div class="ch-status" id="ch-rec-status"></div>',
+  '      <div class="ch-pager" id="ch-rec-pager-top"></div>',
   '      <div class="ch-list ch-rec-list" id="ch-rec-list"></div>',
   '      <div class="ch-pager" id="ch-rec-pager"></div>',
   '      <div class="ch-row ch-row-wrap ch-gap">',
@@ -2296,6 +2350,8 @@ var BROWSE_HTML = [
   '    </div>',
   '    <div class="ch-foot-row">',
   '      <div id="ch-selinfo" class="ch-selinfo"></div>',
+  '      <button class="ch-btn ch-btn-mini ch-btn-ghost" id="ch-sel-all">全选本页</button>',
+  '      <button class="ch-btn ch-btn-mini ch-btn-ghost" id="ch-sel-none">取消全选</button>',
   '      <button class="ch-btn ch-btn-primary" id="ch-import-sel">导入选中</button>',
   '    </div>',
   '  </div>',
@@ -2413,6 +2469,23 @@ function buildUI() {
     resetBrowse();
     loadPage(true);
   });
+  $('ch-browse-pagesize').addEventListener('change', function () {
+    cfg.browsePageSize = Number($('ch-browse-pagesize').value) || 50;
+    saveSettings();
+    resetBrowse();
+    loadPage(true);
+  });
+  $('ch-sel-all').addEventListener('click', function () {
+    (UI.items || []).forEach(function (it) {
+      UI.selected[itemKey(it)] = true;
+    });
+    syncSelectionUi();
+    flash('已全选本页 ' + (UI.items || []).length + ' 张', 1800, 'info');
+  });
+  $('ch-sel-none').addEventListener('click', function () {
+    UI.selected = {};
+    syncSelectionUi();
+  });
   $('ch-search').addEventListener('click', function () {
     UI.keyword = ($('ch-keyword').value || '').trim();
     resetBrowse();
@@ -2472,8 +2545,7 @@ function buildUI() {
     flash('已重新洗牌', 1800, 'info');
   });
   $('ch-loadmore').addEventListener('click', function () { loadPage(false); });
-  $('ch-import-sel').addEventListener('click', function () { importSelection(); });
-  $('ch-scan').addEventListener('click', function () { doScan(); });
+  $('ch-import-sel').addEventListener('click', function () { importSelection(); });  $('ch-scan').addEventListener('click', function () { doScan(); });
   $('ch-checkup').addEventListener('click', function () { doCheckUpdates(); });
   $('ch-update-all').addEventListener('click', function () { applyAllUpdates(); });
   $('ch-export').addEventListener('click', doExport);
@@ -2485,6 +2557,7 @@ function buildUI() {
   $('ch-source').value = cfg.source;
   $('ch-rec-pagesize').value = String(recPageSize());
   $('ch-rec-sort').value = cfg.recSort || 'updated';
+  $('ch-browse-pagesize').value = String(browsePageSize());
   fillKinds();
   fillSettings();
 }
@@ -2538,11 +2611,18 @@ function fillKinds() {
   sel.value = UI.kind;
 }
 
+function browsePageSize() {
+  var n = Number(cfg && cfg.browsePageSize);
+  return [50, 100, 200].indexOf(n) >= 0 ? n : 50;
+}
+
 function resetBrowse() {
   UI.items = [];
   UI.itemMap = {};
   UI.page = 0;
+  UI.total = 0;
   UI.hasMore = false;
+  UI.searchMode = false;
   UI.selected = {};
   UI.status = {};
   UI.searchScan = 0;
@@ -2552,22 +2632,25 @@ function resetBrowse() {
   updateSelInfo();
 }
 
-async function loadPage(first) {
+async function loadPage(first, pageNo) {
   if (UI.loading) return;
   UI.loading = true;
   var btn = $('ch-loadmore');
   if (btn) btn.disabled = true;
+  var size = browsePageSize();
   var kw = String(UI.keyword || '').trim();
-  var nextPage = first ? 1 : UI.page + 1;
+  var target = Number(pageNo) || (first ? 1 : UI.page + 1);
   if (first) { UI.searchScan = 0; UI.searchLastPage = 0; }
-  if (kw) {
+  var searching = !!kw;
+  if (searching) {
     setStatus('正在' + site().label + '搜索「' + kw + '」…');
   } else {
-    setStatus('正在请求 ' + site().label + ' …');
+    setStatus('正在请求 ' + site().label + ' 第 ' + target + ' 页…');
   }
+  var soulaiScan = !!(kw && cfg.source === 'soulai');
   var r;
   try {
-    if (kw && cfg.source === 'soulai') {
+    if (soulaiScan) {
       // SoulAI 没有可用的站内搜索：从上次扫到的页继续往下翻，边翻边筛
       var from = first ? 1 : ((UI.searchLastPage || UI.page) + 1);
       r = await soulai.search(kw, from, 6, function (scanned, hits) {
@@ -2578,7 +2661,7 @@ async function loadPage(first) {
         UI.searchLastPage = r.lastPage || from;
       }
     } else {
-      r = await site().list(UI.kind, nextPage, kw);
+      r = await site().list(UI.kind, target, kw, size);
     }
   } catch (e) {
     r = { ok: false, error: errMsg(e) };
@@ -2600,34 +2683,109 @@ async function loadPage(first) {
     setStatus('请求失败：' + (r.error || '未知错误') + hint, 'error');
     return;
   }
-  if (!(kw && cfg.source === 'soulai')) UI.page = nextPage;
-  UI.hasMore = !!r.hasMore;
+
+  UI.searchMode = soulaiScan;
   var added = 0;
-  r.items.forEach(function (it) {
-    var k = itemKey(it);
-    if (!UI.itemMap[k]) {
-      UI.items.push(it);
-      UI.itemMap[k] = it;
-      added++;
-    }
-  });
+  if (soulaiScan) {
+    (r.items || []).forEach(function (it) {
+      var k = itemKey(it);
+      if (!UI.itemMap[k]) { UI.items.push(it); UI.itemMap[k] = it; added++; }
+    });
+  } else {
+    // 普通分页：整页替换，页码与总数跟着服务端走
+    UI.items = [];
+    UI.itemMap = {};
+    (r.items || []).forEach(function (it) {
+      var k = itemKey(it);
+      if (!UI.itemMap[k]) { UI.items.push(it); UI.itemMap[k] = it; added++; }
+    });
+    UI.page = target;
+    UI.total = Number(r.total) || 0;
+  }
+  UI.hasMore = !!r.hasMore;
   var via = r.transport ? ('通道：' + r.transport) : '';
-  if (kw) {
-    var tail = (cfg.source === 'soulai')
+  if (searching) {
+    var tail = soulaiScan
       ? ('已扫 ' + (UI.searchScan || 0) + ' 条 · 命中 ' + UI.items.length + ' 条')
-      : ('共 ' + UI.items.length + ' 条' + (r.total ? (' / ' + r.total) : ''));
+      : ('本页 ' + UI.items.length + ' 条' + (r.total ? (' / 共 ' + r.total + ' 条') : ''));
     setStatus('搜索「' + kw + '」：' + tail + (via ? ('　' + via) : ''));
   } else {
-    setStatus('共 ' + UI.items.length + ' 条' + (r.total ? (' / ' + r.total) : '') + (via ? ('　' + via) : ''));
+    setStatus('第 ' + UI.page + ' 页 · 本页 ' + UI.items.length + ' 条' + (r.total ? ('　共 ' + r.total + ' 条') : '') + (via ? ('　' + via) : ''));
   }
-  if (kw && cfg.source === 'soulai' && !added) {
+  if (soulaiScan && !added) {
     setStatus('已扫 ' + (UI.searchScan || 0) + ' 条，暂时没命中「' + kw + '」。可以继续「换一批」往下翻。', '');
   }
   renderBrowseList();
+  renderBrowsePagers();
   if (btn) {
-    btn.hidden = !UI.hasMore;
-    btn.textContent = (kw && cfg.source === 'soulai') ? '继续搜索（换一批）' : '加载更多';
+    btn.hidden = !(soulaiScan && UI.hasMore);
+    btn.textContent = soulaiScan ? '继续搜索（换一批）' : '加载更多';
   }
+}
+
+// 浏览页上下两个翻页条：上一页 / 下一页 / 直接跳页
+function renderBrowsePagers() {
+  var boxes = [$('ch-pager-top'), $('ch-pager-bottom')];
+  var size = browsePageSize();
+  var total = Number(UI.total) || 0;
+  var pages = 0;
+  if (!UI.searchMode) {
+    pages = total ? Math.max(1, Math.ceil(total / size)) : (UI.hasMore ? UI.page + 1 : UI.page);
+  }
+  boxes.forEach(function (box) {
+    buildPager(box, {
+      page: UI.page,
+      pages: pages,
+      total: total,
+      size: size,
+      unit: '张',
+      onGo: function (p) { loadPage(false, p); }
+    });
+  });
+}
+
+// 通用翻页条：pages=0 时自动隐藏（例如 SoulAI 的扫描式搜索）
+function buildPager(box, opts) {
+  if (!box) return;
+  box.innerHTML = '';
+  opts = opts || {};
+  var pages = Number(opts.pages) || 0;
+  var page = Number(opts.page) || 1;
+  if (pages < 1) { box.hidden = true; return; }
+  box.hidden = false;
+  var prev = el('button', 'ch-btn ch-btn-mini', '上一页');
+  prev.disabled = page <= 1;
+  prev.addEventListener('click', function () { if (opts.onGo) opts.onGo(page - 1); });
+  var next = el('button', 'ch-btn ch-btn-mini', '下一页');
+  next.disabled = page >= pages;
+  next.addEventListener('click', function () { if (opts.onGo) opts.onGo(page + 1); });
+
+  var info = el('span', 'ch-pager-info', '第 ' + page + ' / ' + pages + ' 页'
+    + (opts.total ? (' · 共 ' + opts.total + ' ' + (opts.unit || '条')) : ''));
+
+  var jump = document.createElement('input');
+  jump.type = 'number';
+  jump.min = '1';
+  jump.max = String(pages);
+  jump.value = String(page);
+  jump.className = 'ch-pager-jump';
+  jump.title = '跳到第几页';
+  var go = el('button', 'ch-btn ch-btn-mini', '跳转');
+  function doJump() {
+    var v = Math.round(Number(jump.value));
+    if (!v || v < 1 || v > pages) { flash('页码超出范围（1 - ' + pages + '）', 2000, 'warn'); return; }
+    if (v === page) return;
+    if (opts.onGo) opts.onGo(v);
+  }
+  go.addEventListener('click', doJump);
+  jump.addEventListener('keydown', function (e) { if (e.key === 'Enter') doJump(); });
+
+  box.appendChild(prev);
+  box.appendChild(next);
+  box.appendChild(info);
+  box.appendChild(el('span', 'ch-pager-sep', '跳到'));
+  box.appendChild(jump);
+  box.appendChild(go);
 }
 
 function badgeFor(it) {
@@ -2722,6 +2880,7 @@ function renderBrowseList() {
     applyRowSelection(row, key);
     list.appendChild(row);
   });
+  updateSelInfo();
 }
 
 function updateSelInfo() {
@@ -2730,6 +2889,21 @@ function updateSelInfo() {
   if (info) info.textContent = n ? ('已选 ' + n + ' 张') : '点卡片勾选';
   var btn = $('ch-import-sel');
   if (btn) btn.disabled = !n || UI.busy;
+  var all = $('ch-sel-all');
+  if (all) all.disabled = !(UI.items && UI.items.length) || UI.busy;
+  var none = $('ch-sel-none');
+  if (none) none.disabled = !n || UI.busy;
+}
+
+// 不重绘列表，只把当前勾选状态同步到每一行（全选 / 取消全选后用）
+function syncSelectionUi() {
+  var list = $('ch-list');
+  if (list) {
+    Array.prototype.forEach.call(list.querySelectorAll('.ch-card'), function (row) {
+      applyRowSelection(row, row.getAttribute('data-key'));
+    });
+  }
+  updateSelInfo();
 }
 
 // 选中态：整行描边 + 「已选」标签，避免在长列表里看不出勾了哪些
@@ -2991,21 +3165,20 @@ function askChoice(opts) {
   });
 }
 
+// 记录列表的搜索只吃记录里已有的快照字段（名称/作者/备注/标签/简介），
+// 不去读角色卡本体：卡有几百上千张时也不会因为渲染列表而卡死。
+function recSearchHay(r) {
+  return [r.name, r.author, r.note, (r.tags || []).join(' '), r.desc || '']
+    .join(' ').toLowerCase();
+}
+
 async function renderRecs() {
   var list = $('ch-rec-list');
   if (!list) return;
-  var chars = [];
-  try { chars = await library(); } catch (e) { chars = []; }
-  var idx = charIdx(chars);
   var all = allRecs().sort(function (a, b) { return (b.updatedAt || b.at || 0) - (a.updatedAt || a.at || 0); });
 
   var kw = String(REC.kw || '').trim().toLowerCase();
-  var filtered = !kw ? all : all.filter(function (r) {
-    var hay = [r.name, r.author, r.note].join(' ').toLowerCase();
-    var c = idx[String(r.avatar || '')];
-    if (c) hay += ' ' + cardTextOf(c);
-    return hay.indexOf(kw) >= 0;
-  });
+  var filtered = !kw ? all : all.filter(function (r) { return recSearchHay(r).indexOf(kw) >= 0; });
 
   var mode = cfg.recSort || 'updated';
   if (mode === 'random') {
@@ -3043,7 +3216,7 @@ async function renderRecs() {
     renderPager(0, size, REC.page);
     return;
   }
-  slice.forEach(function (rec) { list.appendChild(recRow(rec, idx)); });
+  slice.forEach(function (rec) { list.appendChild(recRow(rec)); });
   renderPager(filtered.length, size, REC.page);
 
   var ub = $('ch-update-all');
@@ -3103,7 +3276,7 @@ async function openChatWith(rec) {
   flash('当前宿主不支持从扩展切换角色，请到角色列表里手动点选', 4000, 'error');
 }
 
-function recRow(rec, idx) {
+function recRow(rec) {
   var row = el('div', 'ch-card ch-card-rec');
   row.setAttribute('data-key', recKey(rec.site, rec.id));
 
@@ -3127,26 +3300,20 @@ function recRow(rec, idx) {
   var main = el('div', 'ch-card-main');
   main.appendChild(el('div', 'ch-card-title', rec.name || '(未命名)'));
 
-  var ch = idx[String(rec.avatar || '')];
-  var d = ch ? cardDataOf(ch) : null;
   var bits = [sourceLabel(rec)];
-  if (d && d.creator) bits.push(d.creator);
+  if (rec.author) bits.push(rec.author);
   if (rec.avatar) bits.push('已绑定');
   if (rec.updatedAt || rec.at) bits.push(fmtTime(rec.updatedAt || rec.at));
   main.appendChild(el('div', 'ch-card-sub', bits.join(' · ')));
 
-  if (d) {
-    var tags = (d.tags || []).slice(0, 6);
-    if (tags.length) {
-      var tagRow = el('div', 'ch-tags');
-      tags.forEach(function (t) { tagRow.appendChild(el('span', 'ch-tag', String(t))); });
-      main.appendChild(tagRow);
-    }
-    var desc = String(d.description || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-    if (desc) main.appendChild(el('div', 'ch-card-sum', clip(desc, 90)));
-  } else if (rec.note) {
-    main.appendChild(el('div', 'ch-card-sum', clip(rec.note, 90)));
+  var tags = (rec.tags || []).slice(0, 6);
+  if (tags.length) {
+    var tagRow = el('div', 'ch-tags');
+    tags.forEach(function (t) { tagRow.appendChild(el('span', 'ch-tag', String(t))); });
+    main.appendChild(tagRow);
   }
+  var desc = rec.desc || rec.note || '';
+  if (desc) main.appendChild(el('div', 'ch-card-sum', clip(desc, 90)));
   if (rec.updateAvailable) main.appendChild(el('span', 'ch-badge ch-badge-warn', '可更新'));
   row.appendChild(main);
 
@@ -3181,54 +3348,67 @@ function recRow(rec, idx) {
   return row;
 }
 
+// 记录页上下两个翻页条
 function renderPager(total, size, page) {
-  var box = $('ch-rec-pager');
-  if (!box) return;
-  box.innerHTML = '';
-  if (!total) return;
-  var pages = Math.max(1, Math.ceil(total / size));
-  var prev = el('button', 'ch-btn ch-btn-mini', '上一页');
-  prev.disabled = page <= 1;
-  prev.addEventListener('click', function () { REC.page = page - 1; renderRecs(); });
-  var next = el('button', 'ch-btn ch-btn-mini', '下一页');
-  next.disabled = page >= pages;
-  next.addEventListener('click', function () { REC.page = page + 1; renderRecs(); });
-  box.appendChild(prev);
-  box.appendChild(el('span', 'ch-pager-info', '第 ' + page + ' / ' + pages + ' 页 · 共 ' + total + ' 条'));
-  box.appendChild(next);
+  var pages = total ? Math.max(1, Math.ceil(total / size)) : 0;
+  [$('ch-rec-pager-top'), $('ch-rec-pager')].forEach(function (box) {
+    buildPager(box, {
+      page: page,
+      pages: pages,
+      total: total,
+      size: size,
+      unit: '条',
+      onGo: function (p) { REC.page = p; renderRecs(); }
+    });
+  });
 }
 
-// 编辑弹层：能改角色卡本身（名称/标签/简介/性格/场景/开场白），也能改仓库备注
+// 编辑弹层：进入时才单独读这一张卡的完整内容，字段跟酒馆原生编辑面板对齐；
+// 保存后写回酒馆再丢掉这份内存副本（不缓存整库，避免卡多时卡顿）。
 async function editRecDialog(rec) {
   if (document.querySelector('.ch-mask')) return;
-  var chars = [];
-  try { chars = await library(); } catch (e) { chars = []; }
-  var ch = charIdx(chars)[String(rec.avatar || '')] || null;
+  var ch = null;
+  if (rec.avatar) {
+    flash('正在读取这张角色卡…', 2200, 'info');
+    try { ch = await fetchCharacterFull(rec.avatar); } catch (e) { ch = null; }
+  }
   var d = ch ? cardDataOf(ch) : null;
   var locked = !d;
 
+  var exts = (d && d.extensions && typeof d.extensions === 'object') ? d.extensions : {};
+  var dp = (exts && exts.depth_prompt) ? exts.depth_prompt : {};
+
   var defs = [
-    { k: 'name', label: '名称', v: d ? (d.name || '') : (rec.name || ''), rows: 0 },
+    { k: 'name', label: '角色名称', v: d ? (d.name || '') : (rec.name || ''), rows: 0 },
     { k: 'creator', label: '作者', v: d ? (d.creator || '') : (rec.author || ''), rows: 0 },
+    { k: 'character_version', label: '版本', v: d ? (d.character_version || '') : '', rows: 0 },
     { k: 'tags', label: '标签（逗号分隔）', v: d ? (d.tags || []).join(', ') : '', rows: 0 },
-    { k: 'description', label: '简介 / 正文', v: d ? (d.description || '') : '', rows: 6 },
-    { k: 'personality', label: '性格', v: d ? (d.personality || '') : '', rows: 3 },
-    { k: 'scenario', label: '场景', v: d ? (d.scenario || '') : '', rows: 2 },
-    { k: 'first_mes', label: '开场白', v: d ? (d.first_mes || '') : '', rows: 4 },
-    { k: 'note', label: '备注（只存在仓库记录里）', v: rec.note || '', rows: 2 }
+    { k: 'creator_notes', label: '创作者备注', v: d ? (d.creator_notes || '') : '', rows: 3 },
+    { k: 'description', label: '角色描述', v: d ? (d.description || '') : '', rows: 8 },
+    { k: 'personality', label: '性格摘要', v: d ? (d.personality || '') : '', rows: 3 },
+    { k: 'scenario', label: '场景', v: d ? (d.scenario || '') : '', rows: 3 },
+    { k: 'first_mes', label: '开场白', v: d ? (d.first_mes || '') : '', rows: 5 },
+    { k: 'mes_example', label: '对话示例', v: d ? (d.mes_example || '') : '', rows: 5 },
+    { k: 'system_prompt', label: '系统提示词', v: d ? (d.system_prompt || '') : '', rows: 3 },
+    { k: 'post_history_instructions', label: '历史后指令', v: d ? (d.post_history_instructions || '') : '', rows: 3 },
+    { k: 'alternate_greetings', label: '备用开场白（一行一条）', v: d ? (d.alternate_greetings || []).join('\n') : '', rows: 4 },
+    { k: 'depth_prompt_prompt', label: '插入深度提示词', v: dp.prompt || '', rows: 2 },
+    { k: 'depth_prompt_depth', label: '插入深度（数字）', v: (dp.depth === undefined || dp.depth === null) ? '' : String(dp.depth), rows: 0, type: 'number' },
+    { k: 'depth_prompt_role', label: '插入角色（system / user / assistant）', v: dp.role || '', rows: 0 },
+    { k: 'note', label: '仓库备注（只存记录里，不写进卡）', v: rec.note || '', rows: 2 }
   ];
 
   var html = '<div class="ch-dialog ch-dialog-edit" role="dialog" aria-modal="true">'
-    + '<div class="ch-dialog-title">编辑《' + esc(rec.name || '') + '》</div>'
+    + '<div class="ch-dialog-title">编辑《' + esc(d ? (d.name || rec.name || '') : (rec.name || '')) + '》</div>'
     + (locked ? '<div class="ch-dialog-tip">这条记录没有绑定角色库里的卡（可能已被删除），只能改名称、作者和备注。</div>' : '')
     + '<div class="ch-edit-fields">';
   defs.forEach(function (f) {
-    var dis = (locked && f.k !== 'note' && f.k !== 'creator') ? ' disabled' : '';
+    var dis = (locked && f.k !== 'note' && f.k !== 'creator' && f.k !== 'name') ? ' disabled' : '';
     html += '<label class="ch-edit-row"><span>' + esc(f.label) + '</span>';
     if (f.rows) {
       html += '<textarea data-k="' + f.k + '" rows="' + f.rows + '"' + dis + '>' + esc(f.v) + '</textarea>';
     } else {
-      html += '<input data-k="' + f.k + '" type="text" value="' + esc(f.v) + '"' + dis + ' />';
+      html += '<input data-k="' + f.k + '" type="' + (f.type || 'text') + '" value="' + esc(f.v) + '"' + dis + ' />';
     }
     html += '</label>';
   });
@@ -3271,32 +3451,62 @@ async function editRecDialog(rec) {
 async function saveRecEdit(rec, ch, vals) {
   var name = String(vals.name || '').trim();
   if (!name) throw new Error('名称不能为空');
+  var tags = String(vals.tags || '').split(/[,，、]+/).map(function (t) { return t.trim(); }).filter(Boolean);
+  var description = String(vals.description || '');
+  var creator = String(vals.creator || '').trim();
+  var alts = String(vals.alternate_greetings || '').split('\n').map(function (s) { return s.replace(/\r$/, ''); }).filter(function (s, i, a) { return s.length || (i < a.length - 1); });
+
   if (ch) {
-    var card = { name: ch.name, avatar: ch.avatar, data: Object.assign({}, cardDataOf(ch)) };
-    card.data.name = name;
-    card.data.creator = String(vals.creator || '').trim();
-    card.data.tags = String(vals.tags || '').split(/[,，、]+/).map(function (t) { return t.trim(); }).filter(Boolean);
-    card.data.description = String(vals.description || '');
-    card.data.personality = String(vals.personality || '');
-    card.data.scenario = String(vals.scenario || '');
-    card.data.first_mes = String(vals.first_mes || '');
+    var base = Object.assign({}, cardDataOf(ch));
+    base.name = name;
+    base.creator = creator;
+    base.character_version = String(vals.character_version || '').trim();
+    base.tags = tags;
+    base.creator_notes = String(vals.creator_notes || '');
+    base.description = description;
+    base.personality = String(vals.personality || '');
+    base.scenario = String(vals.scenario || '');
+    base.first_mes = String(vals.first_mes || '');
+    base.mes_example = String(vals.mes_example || '');
+    base.system_prompt = String(vals.system_prompt || '');
+    base.post_history_instructions = String(vals.post_history_instructions || '');
+    base.alternate_greetings = alts;
+
+    var exts = Object.assign({}, (base.extensions && typeof base.extensions === 'object') ? base.extensions : {});
+    var dp = Object.assign({}, exts.depth_prompt || {});
+    dp.prompt = String(vals.depth_prompt_prompt || '');
+    var depthRaw = String(vals.depth_prompt_depth || '').trim();
+    if (depthRaw === '') delete dp.depth; else dp.depth = Number(depthRaw);
+    dp.role = String(vals.depth_prompt_role || '').trim();
+    if (!dp.prompt && depthRaw === '' && !dp.role) delete exts.depth_prompt;
+    else exts.depth_prompt = dp;
+    base.extensions = exts;
+
+    var card = { name: name, avatar: ch.avatar, data: base };
     await editCharacter(card, null, ch.avatar, ch);
     invalidateLibrary();
     try { await refreshCharacterList(); } catch (e) { /* ignore */ }
-    // 有的宿主在改名时会连 png 一起改名：按名字重新找回这张卡，别让绑定断掉
+    // 有的宿主在改名时会连 png 一起改名：从宿主已加载的列表里按名字找回这张卡，
+    // 不去再拉一遍整库（卡多时那一步很慢）
     try {
-      var chars2 = await library(true);
+      var S2 = st();
+      var chars2 = (S2 && Array.isArray(S2.characters)) ? S2.characters : [];
       var hit = null;
-      chars2.forEach(function (c) {
-        if (hit) return;
-        var dd = cardDataOf(c);
-        if (String(dd.name || '') === name) hit = c;
-      });
+      for (var ci = 0; ci < chars2.length; ci++) {
+        var dd = cardDataOf(chars2[ci]);
+        if (String(dd.name || '') === name) { hit = chars2[ci]; break; }
+      }
       if (hit && hit.avatar) rec.avatar = String(hit.avatar);
     } catch (e) { /* ignore */ }
+    // 用完就丢：不把这张卡的正文留在内存里
+    LIB_CACHE.chars = null;
+    LIB_CACHE.index = null;
+    LIB_CACHE.at = 0;
   }
   rec.name = name;
-  if (!ch) rec.author = String(vals.creator || '').trim();
+  rec.author = creator;
+  rec.tags = tags.slice(0, 8);
+  rec.desc = clip(description.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160);
   rec.note = String(vals.note || '');
   putRec(rec);
   return rec;
@@ -3305,7 +3515,7 @@ async function saveRecEdit(rec, ch, vals) {
 async function deleteRecDialog(rec) {
   var ch = null;
   if (rec.avatar) {
-    try { ch = charIdx(await library())[String(rec.avatar)] || null; } catch (e) { ch = null; }
+    try { ch = await fetchCharacterFull(rec.avatar); } catch (e) { ch = null; }
   }
   var btns = [
     { label: '取消', value: null },
@@ -3570,4 +3780,5 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
 

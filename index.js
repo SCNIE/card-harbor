@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.4.2';
+var VERSION = '1.4.3';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -43,7 +43,7 @@ var DEFAULTS = {
   recSort: 'updated',
   importConcurrency: 3,
   thumbProxy: true,
-  skipConfirm: true,
+  skipConfirm: false,
   uiMode: 'settings'
 };
 
@@ -4388,6 +4388,8 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
+
 
 
 

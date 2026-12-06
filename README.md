@@ -1,0 +1,167 @@
+# 角色卡仓库 · Card Harbor
+
+把 `py-work/miss`（蜜丝AI 抓卡）和 `py-work/soulai`（SoulAI 下载器）两个 Python 项目的能力搬进酒馆：
+在酒馆界面里浏览两个站点的角色卡，一键导入成带头像、带角色书、带开场白的完整卡，
+并按**内容指纹**判重、检测更新、原地更新已有卡。
+
+适用 TauriTavern / SillyTavern，电脑与手机共用同一套界面。
+
+---
+
+## 安装
+
+扩展目录已经就位：
+
+```
+tauritavern/data/default-user/extensions/card-harbor/
+├── manifest.json
+├── index.js
+├── style.css
+└── README.md
+```
+
+重启（或刷新）酒馆即可加载。
+
+## 打开
+
+两种入口，内容一样：
+
+- 扩展设置面板里的「打开角色卡仓库」按钮
+- 右下角的圆形「卡」悬浮按钮（手机上也在这里）
+
+打开后是右侧抽屉（手机上是全屏面板），三个页签：
+
+| 页签 | 作用 |
+|---|---|
+| 浏览 | 选来源和榜单，看列表，勾选后批量导入 |
+| 记录 | 台账：已导入的卡、绑定到的头像、可更新的卡；扫描现有角色库；导出/导入记录 |
+| 设置 | 域名、token、请求通道、中继、映射开关 |
+
+## 浏览
+
+- **蜜丝AI**：日榜 / 周榜 / 月榜 / 热度榜 / 精选榜 / 最新作品 / 热门作品 / 黄金展示位 / 低消耗专区
+- **SoulAI**：大厅全部 / 最新上架 / 今日上新 / 官方推荐 / 优秀作品
+
+关键词只有蜜丝支持服务端搜索；SoulAI 是拉一页后在本地按名称、简介、标签过滤。
+
+每张卡右下角的「导入」是单张导入；勾选多张后点底部「导入选中」是批量导入（逐张串行，避免把站点打崩）。
+
+## 判重与更新
+
+判重分三层，**先看内容再看名字**：
+
+1. **来源 + id**：`missai|char-xxx` 或 `soulai|16974083`。同一个 id 再来一次，就是"更新"而不是"新卡"。
+2. **全指纹**（名称 + 开场白 + 正文，归一化后取哈希）：跨来源比对。同一张卡从蜜丝和 SoulAI
+   各抓到一次，指纹相同 → 只留一份。
+3. **主指纹**（只有名称 + 开场白）：内容不完全一致但看着像同一张，会提示"疑似同卡"，按新卡导入并标明。
+
+更新判定用的是「站点版本号 + 内容哈希」双条件：站点更新时间变了会去拉详情，详情哈希变了才算真更新。
+
+- 默认**原地更新**：走 `/api/characters/edit`，写回同一个 `.png`，聊天目录不变，历史对话保留。
+- 编辑接口不可用时退回「删除（保留聊天）+ 重建」，同样保住 `chats/<stem>/`。
+- 想要"更新另存为新卡"，在设置里把「检测到更新时」改成 `另存为一张新卡`（旧卡留着当存档）。
+- 「记录」页检查完更新会冒出「应用全部更新（n）」按钮，一键批量更新；设置里还能打开
+  「打开记录页自动检查更新」和「检查完自动应用更新」，变成全自动。
+
+## 读取已有角色卡
+
+第一次用的时候，点「记录」页的**扫描角色库**：把当前角色库里每张卡的名字、开场白、正文算成指纹写进台账。
+这样：
+
+- 之前用别的方式导入的卡，也会被认出来，不会再重复导一遍；
+- 台账里只有来源记录、还没绑定头像的卡，会被自动绑定到库里那张卡上——之后检测到更新，就能直接更新它。
+
+台账存在 `localStorage` 的 `card-harbor.db.v1`，可以「导出记录」成 JSON 备份、「导入记录」合并回来。
+
+## 请求通道（重要）
+
+两个站点的跨域行为不一样，所以做了三级通道，设置里可以锁定其中一个：
+
+| 通道 | 说明 |
+|---|---|
+| `tauri` | 用 `window.__TAURI__.http.fetch`，原生请求不吃 CORS。桌面端/安卓端如果 TauriTavern 暴露了这个对象就优先用它 |
+| `direct` | 普通 `fetch`。SoulAI 返回了 `Access-Control-Allow-Origin: *`，这条路全平台可用 |
+| `relay` | 用户自填的中继前缀，只支持 GET。给蜜丝兜底 |
+
+默认 `自动`：Tauri → 直连 → 中继，前一个失败自动换下一个。状态栏会显示这次实际走的是哪个通道。
+
+> **蜜丝的接口不带 CORS 头**，浏览器/WebView 直连读不到响应。所以手机上如果没有 Tauri HTTP，
+> 就需要在设置里填一个中继前缀。**默认留空**——公网免费代理（codetabs、allorigins 之类）实测经常挂，
+> 填了也用不久。建议自建一个几十行的反代，比如 Cloudflare Worker：
+>
+> ```js
+> export default {
+>   async fetch(req) {
+>     const target = decodeURIComponent(new URL(req.url).searchParams.get('url'));
+>     const r = await fetch(target, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+>     return new Response(await r.text(), {
+>       headers: { 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json' }
+>     });
+>   }
+> }
+> ```
+>
+> 然后把 `https://你的worker.workers.dev/?url=` 填进「中继前缀」。
+> （前缀里带 `{url}` 的话会原位替换，否则就直接拼在末尾。）
+> SoulAI 直连没问题，手机上可以直接用。
+
+## SoulAI 的 token
+
+匿名接口只有 25 个字段：没有世界观、世界书、示例对话，卡片会薄一些（扩展会在 `creator_notes` 里明说）。
+在设置里填上 `token` 后重新导入，就会拿完整的 52 字段（`aiBackground` / `aiWorldBook` / `aiOutward` 等）。
+
+token 失效时接口返回 `code:102`，扩展会自动降级到匿名接口，不会中断导入。
+
+## 字段怎么落的
+
+### 蜜丝AI
+
+站点的 `description` 是**整页 HTML**（当展示页用），直接塞进 `description` 会浪费大量 token，所以：
+
+- `description` ← HTML 转纯文本（脚本/样式/注释整段丢弃）
+- `first_mes` 优先级：`firstMes` → 展示页（可选）→ `alternateGreetings[0]` → **description 正文**
+  （实测这批卡的开场白就写在正文里，不回落就会出现"该聊天没有开场白"）
+- 开场白取自正文时，`description` 只留前 300 字 + 「完整设定见开场白」，避免同一段内容每轮送两遍（可关）
+- `personality` ← `personality`，空则用 `promptData.aiIdentityStylePrompt`
+- `system_prompt` ← `systemPrompt`，空则用 `promptData.systemPrompt`
+- `post_history_instructions` ← `postHistoryInstructions` + `promptData` 的 `breakArmorWord` / `writingStylePrompt` / `postPrompt`
+- `promptData.worldViewPrompt` 追加到 `description` 末尾，原文另存 `extensions.missai.promptData`
+- 带 `<script>` 的展示页（选了"保留展示页"时）会包成 ` ```html ` 围栏——酒馆助手只对 `<pre>` 里的内容挂 iframe，
+  不包围栏就是"能看不能点"；围栏里还会顺手做三件事：视口单位 `vh` 换算成 `px`（否则 iframe 会滚雪球撑高）、
+  去控制字符、注入"复制 → 酒馆输入框"的 shim
+
+### SoulAI
+
+- `first_mes` = `greeting[0].screen` + `greeting[0].message`（画面 + 对白，两个都要），其余 greeting 进备用
+- `description` = `aiBackground` + `aiDetailBackground`，再补齐【简介】【外貌】【职业】【人物关系】【年龄性别】【状态栏】【其他说明】
+- `scenario` = `aiStatusMenus.initialStatus`
+- `mes_example` = `aiAnswerExample` 拼成 `{{user}}: … / {{char}}: …`
+- `system_prompt` = `aiOtherInstructions`，`post_history_instructions` = `aiNote`
+- `aiWorldBook` → `character_book`（`position` 只有 `before_char` 被 ST 认，其余一律 `after_char`）
+
+### 共同
+
+头像会下载下来转成 PNG 一起写进去（超过设定边长会等比缩放），所以换设备、断网都不会变成空白头像。
+两个站点的原始字段都留在 `extensions.missai` / `extensions.soulai` 里，映射错了也能从那里还原。
+
+## 已知限制
+
+- 蜜丝公开接口拿不到 `promptData`（付费卡才有），所以免费卡的性格/系统提示常为空，靠正文撑。
+- 蜜丝的正文里的配图在转纯文本时会丢；要保留视觉就打开「保留蜜丝展示页作为开场白」。
+- SoulAI 无 token 时字段有限（见上）。
+- 中继只做 GET，SoulAI 的 POST 走不了中继；如果连 Tauri HTTP 也没有、直连又被拦，那就只能等网络环境变化。
+- 记录存 `localStorage`，清浏览器数据会丢——重要的话先导出。
+- 批量导入是串行的，一张大约 1～3 秒（详情 + 头像 + 写库）。
+
+## 和两个 Python 项目的关系
+
+| | Python 项目 | 本扩展 |
+|---|---|---|
+| 运行位置 | 本地脚本，产物落盘 | 酒馆内，直接写角色库 |
+| 判重 | 按文件名/短哈希 | 内容指纹（名称+开场白+正文）+ 来源版本号 |
+| 更新 | 重新导出覆盖文件 | 检测站点版本 → 原地更新角色卡，聊天保留 |
+| 展示页 | `--panel-fence` 等命令行参数 | 设置里勾选 |
+| 移动端 | 需要 Python 环境 | 直接可用（受 CORS 约束，见"请求通道"） |
+
+字段映射规则基本照搬 `missai_to_st.py` 的 `build_st_card()` 和 `soulai_hall_crawler.py` 的 `card_fields()`，
+包括那几条踩过坑的判断（`<head>` 必须带尖括号、`position` 只认 `before_char`、开场白不能为空）。

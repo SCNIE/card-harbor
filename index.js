@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.4.0';
+var VERSION = '1.4.1';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -42,6 +42,7 @@ var DEFAULTS = {
   recPageSize: 50,
   recSort: 'updated',
   importConcurrency: 3,
+  thumbProxy: true,
   uiMode: 'settings'
 };
 
@@ -1613,6 +1614,42 @@ async function getImageBytes(url, maxSide) {
   return null;
 }
 
+// 列表封面小图：站点原图动辄 70~250KB，一页 50 张就是 5MB+，手机端又慢又卡。
+// 默认走图片代理要 320px 的 webp（约 18KB/张），代理挂了再回退原图。
+function coverThumbUrl(url, w) {
+  if (!url) return '';
+  if (cfg && cfg.thumbProxy === false) return url;
+  if (/^data:/i.test(url)) return url;
+  return proxyImageUrl(url, w || 320);
+}
+
+// 图片进视口附近才真正发请求（IntersectionObserver），避免一次开 50~200 个图片请求
+function lazyCover(img, fullUrl) {
+  var thumb = coverThumbUrl(fullUrl, 320);
+  img.dataset.full = fullUrl;
+  img.setAttribute('decoding', 'async');
+  img.loading = 'lazy';
+  function start() {
+    img.setAttribute('data-stage', thumb === fullUrl ? 'full' : 'thumb');
+    img.src = thumb;
+    img.onerror = function () {
+      if (img.getAttribute('data-stage') === 'thumb' && img.dataset.full) {
+        img.setAttribute('data-stage', 'full');
+        img.src = img.dataset.full;
+        return;
+      }
+      img.style.display = 'none';
+    };
+  }
+  if (typeof IntersectionObserver !== 'function') { start(); return; }
+  var io = new IntersectionObserver(function (entries) {
+    for (var i = 0; i < entries.length; i++) {
+      if (entries[i].isIntersecting) { io.disconnect(); start(); return; }
+    }
+  }, { rootMargin: '260px' });
+  io.observe(img);
+}
+
 async function fetchAvatar(url, referer) {
   if (!url) return null;
   var buf = await getImageBytes(url, cfg.avatarMax);
@@ -2914,7 +2951,15 @@ function toggleDrawer(force) {
   if (want) {
     d.hidden = false;
     d.classList.add('open');
-    if (!UI.items.length) loadPage(true);
+    if (!UI.items.length) {
+      var cached = restoreBrowseCache();
+      if (cached) {
+        // 先用缓存秒开，随后后台刷新第一页（不阻塞 drawer 动画）
+        setTimeout(function () { loadPage(true); }, 60);
+      } else {
+        loadPage(true);
+      }
+    }
     if (UI.tab === 'recs') renderRecs();
   } else {
     d.classList.remove('open');
@@ -2973,6 +3018,47 @@ function resetBrowse() {
   var list = $('ch-list');
   if (list) list.innerHTML = '';
   updateSelInfo();
+}
+
+// 浏览第一页缓存：慢网下打开抽屉先秒出上次的列表，再后台刷新，省掉 1.5~3 秒白屏
+var BROWSE_CACHE_KEY = 'card-harbor.browse.v1';
+
+function saveBrowseCache() {
+  if (UI.keyword) return;
+  if (UI.page !== 1) return;
+  try {
+    window.localStorage.setItem(BROWSE_CACHE_KEY, JSON.stringify({
+      at: Date.now(), source: cfg.source, kind: UI.kind, size: browsePageSize(),
+      total: UI.total, hasMore: UI.hasMore, items: (UI.items || []).slice(0, 60)
+    }));
+  } catch (e) { /* ignore */ }
+}
+
+function readBrowseCache() {
+  try {
+    var raw = window.localStorage.getItem(BROWSE_CACHE_KEY);
+    if (!raw) return null;
+    var c = JSON.parse(raw);
+    if (!c || !Array.isArray(c.items) || !c.items.length) return null;
+    if (c.source !== cfg.source) return null;
+    if (Date.now() - (c.at || 0) > 7 * 24 * 3600 * 1000) return null;
+    return c;
+  } catch (e) { return null; }
+}
+
+function restoreBrowseCache() {
+  var c = readBrowseCache();
+  if (!c) return false;
+  UI.items = c.items;
+  UI.itemMap = {};
+  UI.items.forEach(function (it) { UI.itemMap[itemKey(it)] = it; });
+  UI.page = 1;
+  UI.total = Number(c.total) || 0;
+  UI.hasMore = !!c.hasMore;
+  renderBrowseList();
+  renderBrowsePagers();
+  setStatus('显示上次缓存的列表（' + Math.round((Date.now() - c.at) / 60000) + ' 分钟前）· 正在刷新…');
+  return true;
 }
 
 async function loadPage(first, pageNo) {
@@ -3060,6 +3146,7 @@ async function loadPage(first, pageNo) {
   }
   renderBrowseList();
   renderBrowsePagers();
+  if (!searching) saveBrowseCache();
   if (btn) {
     btn.hidden = !(soulaiScan && UI.hasMore);
     btn.textContent = soulaiScan ? '继续搜索（换一批）' : '加载更多';
@@ -3168,18 +3255,10 @@ function renderBrowseList() {
     var cover = el('div', 'ch-cover');
     if (it.cover) {
       var img = document.createElement('img');
-      img.loading = 'lazy';
       img.alt = '';
-      img.onerror = function () {
-        // 直连被拦（站点对非浏览器请求返回验证页/黑图）时，改走图片代理再试一次
-        if (!img.getAttribute('data-proxied')) {
-          img.setAttribute('data-proxied', '1');
-          img.src = proxyImageUrl(it.cover, 320);
-          return;
-        }
-        img.style.display = 'none';
-      };
-      img.src = it.cover;
+      img.width = 96;
+      img.height = 128;
+      lazyCover(img, it.cover);
       cover.appendChild(img);
     }
     cover.appendChild(chk);
@@ -3663,6 +3742,7 @@ function recRow(rec) {
   if (rec.avatar) {
     var img = document.createElement('img');
     img.loading = 'lazy';
+    img.setAttribute('decoding', 'async');
     img.alt = '';
     img.onerror = function () {
       if (img.getAttribute('data-alt')) { img.style.display = 'none'; return; }
@@ -4297,6 +4377,7 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
 
 
 

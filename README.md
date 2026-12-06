@@ -1,5 +1,11 @@
 # 角色卡仓库 · Card Harbor
 
+## 1.4.9
+
+- 修 1.4.8 引入的问题：导入后酒馆原生角色列表只显示头像和文件名、正文全空。原因是新建的卡只往前端列表推了 `{avatar, name: 文件名, data}`，而酒馆要的是带顶层 `name / description / first_mes ...` 的完整角色对象。
+- 现在建卡后单读一次 `/api/characters/get`，把宿主返回的完整对象放进前端列表；编辑卡后也一样刷新这一项，原生列表和聊天里读到的都是完整正文。
+- 仍然不整库刷新，代价只是每张新建卡多一次单卡请求（几十 KB）。
+
 ## 1.4.8
 
 - 扫描角色库改成「对齐原生列表」：不再整库拉 `/api/characters/all`、也不再逐张 `/api/characters/get`，只用前端已加载的列表；几百张卡也是一次内存比对，秒完成。
@@ -252,6 +258,7 @@ token 失效时接口返回 `code:102`，扩展会自动降级到匿名接口，
 
 字段映射规则基本照搬 `missai_to_st.py` 的 `build_st_card()` 和 `soulai_hall_crawler.py` 的 `card_fields()`，
 包括那几条踩过坑的判断（`<head>` 必须带尖括号、`position` 只认 `before_char`、开场白不能为空）。
+
 
 
 

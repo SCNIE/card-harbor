@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.4.8';
+var VERSION = '1.4.9';
 var DB_KEY = 'card-harbor.db.v1';
 
 var DEFAULTS = {
@@ -2023,6 +2023,34 @@ function runLibrarySync() {
   }).catch(function () { /* ignore */ });
 }
 
+// 打开记录页时先做一次轻对账：酒馆里新建的卡立刻补一条记录。
+// 只补「扩展里完全没有这张卡（按头像和名字都没有）」的，避免和未绑定的站点记录撞成重复行。
+function quickReconcile() {
+  try {
+    var chars = charsFromCtx();
+    if (!chars.length) return;
+    var db = loadDB(), byAv = {}, byName = {}, added = 0;
+    Object.keys(db.items).forEach(function (k) {
+      var rr = db.items[k];
+      if (!rr) return;
+      if (rr.avatar) byAv[String(rr.avatar)] = rr;
+      if (rr.name) byName[fpNorm(rr.name)] = true;
+    });
+    chars.forEach(function (c) {
+      var av = String((c && c.avatar) || '');
+      if (!av || byAv[av]) return;
+      var d = cardDataOf(c) || {};
+      var nm = fpNorm(String(d.name || (c && c.name) || ''));
+      if (nm && byName[nm]) return; // 已有这条卡的记录（可能只是还没绑定），交给整库对账去绑
+      var rec = localRecFromChar(c);
+      db.items[recKey(rec.site, rec.id)] = rec;
+      byAv[av] = rec;
+      if (nm) byName[nm] = true;
+      added++;
+    });
+    if (added) { saveDB(); flushDB(); }
+  } catch (e) { /* ignore */ }
+}
 function scheduleLibrarySync(delay) {
   if (LIB_SYNC_TIMER) return;
   LIB_SYNC_TIMER = setTimeout(runLibrarySync, delay || 1000);
@@ -2152,7 +2180,15 @@ function bindStEvents() {
     });
     S.eventSource.on(ET.CHARACTER_EDITED, function (d) {
       var ch = d && (d.character || (d.detail && d.detail.character));
-      if (ch && ch.avatar) refreshRecFromChar(ch); else scheduleLibrarySync(700);
+      if (!ch || !ch.avatar) { scheduleLibrarySync(700); return; }
+      var av = String(ch.avatar);
+      // 事件里带的对象可能是保存前的旧值，单读一次拿真内容，顺手把前端列表这一项换掉
+      (async function () {
+        var f = null;
+        try { f = await fetchCharacterFullLight(av); } catch (e1) { f = null; }
+        if (f) { await syncCtxChar(av, null, f); refreshRecFromChar(f); }
+        else refreshRecFromChar(ch);
+      })();
     });
     return true;
   } catch (e) {
@@ -2442,18 +2478,46 @@ async function library(force) {
 
 // 新建的卡直接塞进前端角色列表：这样「一键聊天」能按 avatar 拿到索引，
 // 又不用在手机上整库重拉一遍（那是导入结束卡很久的根源）。
-function pushCtxChar(avatar, card) {
+// 按酒馆角色对象的真实结构造一份（顶层有 name/description/first_mes，外加 data），
+// 只塞 { avatar, name: 文件名, data } 是不行的：原生列表会只显示图片和文件名，正文全空。
+function buildCtxCharFromCard(av, card) {
+  var d = (card && card.data) || {};
+  var obj = {};
+  ['name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example',
+    'creatorcomment', 'creator_notes', 'system_prompt', 'post_history_instructions',
+    'alternate_greetings', 'tags', 'creator', 'character_version', 'extensions']
+    .forEach(function (k) { if (d[k] !== undefined) obj[k] = d[k]; });
+  obj.name = String(d.name || av);
+  obj.avatar = String(av);
+  obj.chat = '';
+  obj.create_date = new Date().toISOString();
+  obj.data = d;
+  return obj;
+}
+
+// 校验时已经读过这张卡的对象，建完直接复用，省一次 /api/characters/get。
+var VERIFY_CACHE = {};
+
+// 建卡/改卡之后，把前端角色列表里这一项换成宿主返回的完整对象。
+// 用单卡 /api/characters/get（几十 KB），比整库 /api/characters/all 便宜得多。
+async function syncCtxChar(avatar, card, pre) {
   try {
     var S = st();
     if (!S || !Array.isArray(S.characters) || !avatar) return false;
     var av = String(avatar);
-    if (findCharByAvatar(S.characters, av)) return false;
-    S.characters.push({
-      avatar: av, name: av, chat: '', create_date: '', fav: false,
-      data: (card && card.data) || { name: av }
-    });
+    var full = pre && (pre.name || pre.data) ? pre : null;
+    var hit = full ? null : VERIFY_CACHE[av];
+    if (hit && (Date.now() - hit.at) < 120000) { full = hit.char; delete VERIFY_CACHE[av]; }
+    try { if (!full) full = await fetchCharacterFullLight(av); } catch (e) { full = null; }
+    if (!full || !(full.name || full.data)) { if (!card) return false; full = buildCtxCharFromCard(av, card); }
+    var idx = -1;
+    for (var i = 0; i < S.characters.length; i++) {
+      if (String(S.characters[i].avatar || '') === av) { idx = i; break; }
+    }
+    if (idx >= 0) S.characters[idx] = full;
+    else S.characters.push(full);
     return true;
-  } catch (e) { return false; }
+  } catch (e2) { return false; }
 }
 
 function invalidateLibrary() {
@@ -2504,7 +2568,11 @@ async function fetchCharacterFullLight(avatar) {
     });
     if (!res.ok) return null;
     var j = await res.json();
-    var c = (j && j.character) ? j.character : ((j && j.data && (j.data.name || j.data.data)) ? j.data : j);
+    var c = null;
+    if (j && j.character) c = j.character;
+    else if (j && j.avatar) c = j;
+    else if (j && j.data && (j.data.name || j.data.data)) c = j.data;
+    else c = j;
     if (c && (c.name || c.data)) return c;
   } catch (e) { /* 单卡读不到 */ }
   return null;
@@ -2625,6 +2693,7 @@ async function verifyCreated(avatar, card) {
   if (!c) return { ok: false, problems: ['notfound'] };
   var d = cardDataOf(c);
   if (d === c) return { ok: true, skipped: true }; // 宿主返回的是浅卡，无从判断
+  VERIFY_CACHE[av] = { at: Date.now(), char: c };
   var problems = [];
   function lost(key) {
     var want = String(card.data[key] || '').trim();
@@ -2696,7 +2765,7 @@ async function createWithFallback(card, avatarBlob) {
   }
   if (avatar) {
     registerCharCache(avatar, card);
-    pushCtxChar(avatar, card);
+    await syncCtxChar(avatar, card);
   }
   return avatar;
 }
@@ -2710,11 +2779,9 @@ async function updateExisting(rec, card, avatarBlob) {
   try {
     await editCharacter(card, avatarBlob, rec.avatar, oldChar);
     invalidateLibrary();
-    // 不整库重拉：直接把前端列表里这张卡的数据换成刚写进去的
-    try {
-      var live = findCharByAvatar(charsFromCtx(), rec.avatar);
-      if (live) { live.data = card.data; live.name = String(rec.avatar || live.name); }
-    } catch (eL) { /* ignore */ }
+    // 不整库重拉：单读这一张，把前端列表里那一项换成宿主返回的完整对象
+    // （顶层 name/description/first_mes 都要有，否则原生列表只显示图片和文件名）
+    await syncCtxChar(rec.avatar, card);
     return { mode: 'edit', avatar: rec.avatar };
   } catch (e) {
     warn('原地更新失败，改为删除后重建（聊天保留）', e);
@@ -3581,6 +3648,7 @@ function switchTab(tab) {
   var foot = document.querySelector('.ch-foot');
   if (foot) foot.hidden = tab !== 'browse';
   if (tab === 'recs') {
+    quickReconcile();
     renderRecs();
     if (cfg.autoCheckOnOpen && !UI.pending.length) doCheckUpdates();
   }
@@ -5235,6 +5303,13 @@ if (document.readyState === 'loading') {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
+
+
+
+
+
+
 
 
 

@@ -158,14 +158,55 @@
 
 .ch-body {
   flex: 1 1 auto;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
-  overscroll-behavior: contain;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;              /* 滚动交给各 pane / 列表自己，顶部按钮不再跟着滚走 */
   padding: 10px 12px 16px;
 }
 
 .ch-pane[hidden] {
   display: none !important;
+}
+
+/* 设置页内容长，仍然整页滚动 */
+.ch-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+/* 浏览 / 记录：筛选、搜索、批量操作、翻页条固定在顶部，只有卡片列表滚动 */
+#ch-pane-browse:not([hidden]),
+#ch-pane-recs:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#ch-pane-browse > :not(.ch-scroll),
+#ch-pane-recs > :not(.ch-scroll) {
+  flex: 0 0 auto;
+}
+
+.ch-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding-bottom: 8px;
+}
+
+.ch-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.ch-scroll::-webkit-scrollbar-thumb {
+  background: var(--ch-line);
+  border-radius: 3px;
 }
 
 /* ------------------------------- 表单 ---------------------------------- */
@@ -850,19 +891,6 @@
   white-space: nowrap;
 }
 
-.ch-pager-sep {
-  font-size: 12px;
-  color: var(--ch-dim);
-}
-
-.ch-pager-jump {
-  width: 58px;
-  padding: 4px 6px;
-  font-size: 12.5px;
-  text-align: center;
-  border-radius: 8px;
-}
-
 /* ------------------------------- 编辑弹层 -------------------------------- */
 .ch-dialog-edit {
   width: min(92vw, 520px);
@@ -952,13 +980,6 @@
   .ch-pager {
     gap: 6px;
   }
-  .ch-pager-sep {
-    display: none;
-  }
-  .ch-pager-jump {
-    width: 48px;
-    padding: 3px 4px;
-  }
   .ch-pager .ch-btn-mini {
     padding: 4px 8px;
     font-size: 11.5px;
@@ -1004,3 +1025,212 @@ select#ch-rec-sort {
 
 
 
+
+/* ------------------------------ 正文图片查看器 ------------------------------ */
+.ch-dialog-gallery {
+  width: min(94vw, 560px);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.ch-gal {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 8px;
+  margin: 10px 0 12px;
+  padding: 2px;
+  overflow: auto;
+  max-height: 52vh;
+}
+
+.ch-gal-item {
+  position: relative;
+  border-radius: 10px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, .04);
+  border: 1px solid rgba(255, 255, 255, .08);
+  display: flex;
+  flex-direction: column;
+}
+
+.ch-gal-item img {
+  width: 100%;
+  height: 104px;
+  object-fit: cover;
+  display: block;
+  cursor: zoom-in;
+  background: #0d0f13;
+}
+
+.ch-gal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 3px 6px;
+}
+
+.ch-gal-note {
+  font-size: 10.5px;
+  color: var(--ch-dim, #9aa0ab);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ch-gal-copy {
+  flex: none;
+  padding: 1px 6px;
+  font-size: 10.5px;
+}
+
+.ch-gal-item.ch-gal-broken img {
+  opacity: .35;
+  filter: grayscale(1);
+}
+
+.ch-gal-big {
+  position: fixed;
+  inset: 0;
+  z-index: 41000;
+  background: rgba(0, 0, 0, .88);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 12px;
+  cursor: zoom-out;
+}
+
+.ch-gal-big img {
+  max-width: 96vw;
+  max-height: 86vh;
+  object-fit: contain;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, .6);
+}
+
+.ch-gal-big-close {
+  font-size: 12px;
+  color: rgba(255, 255, 255, .7);
+}
+
+@media (max-width: 480px) {
+  .ch-gal-item img { height: 84px; }
+  .ch-gal { grid-template-columns: repeat(auto-fill, minmax(78px, 1fr)); }
+}
+
+/* ------------------------------ 图库页 ------------------------------ */
+.ch-lib-row {
+  cursor: pointer;
+}
+
+.ch-cover-lib {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  border-radius: 8px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, .06);
+}
+
+.ch-cover-lib img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.ch-empty {
+  padding: 16px 4px;
+  font-size: 12.5px;
+  line-height: 1.8;
+  color: var(--ch-dim, #9aa0ab);
+}
+
+#ch-lib-path {
+  word-break: break-all;
+  line-height: 1.9;
+}
+
+#ch-lib-path code {
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, .08);
+}
+
+/* ---------------------- 左侧快速滑动条（浏览 / 记录） ---------------------- */
+.ch-rail {
+  position: fixed;
+  z-index: 39600;
+  width: 36px;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ch-rail[hidden] {
+  display: none !important;
+}
+
+.ch-rail-bar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 36px;
+  border-radius: 12px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, 0));
+}
+
+.ch-rail-bar::after {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 6px;
+  bottom: 6px;
+  width: 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, .16);
+}
+
+.ch-rail-thumb {
+  position: absolute;
+  left: 0;
+  width: 12px;
+  min-height: 32px;
+  border-radius: 8px;
+  background: linear-gradient(180deg, rgba(130, 168, 255, .96), rgba(91, 140, 255, .86));
+  border: 1px solid rgba(255, 255, 255, .32);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .5);
+}
+
+.ch-rail-active .ch-rail-thumb {
+  background: #82a8ff;
+}
+
+@media (max-width: 480px) {
+  .ch-rail,
+  .ch-rail-bar {
+    width: 40px;
+  }
+}
+
+
+
+
+/* 给左侧滑动条留出专用槽位：条只压在留白里，不挡卡片的勾选圈 */
+#ch-scroll-browse,
+#ch-scroll-recs {
+  padding-left: 40px;
+}
+
+@media (max-width: 480px) {
+  #ch-scroll-browse,
+  #ch-scroll-recs {
+    padding-left: 44px;
+  }
+}

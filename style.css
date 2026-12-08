@@ -1659,3 +1659,48 @@ select#ch-rec-sort {
 
 #ch-wand[hidden] { display: none !important; }
 .ch-mini[hidden] { display: none !important; }
+
+/* ======================= 1.7.7 悬浮球 + 图库浮窗 ======================= */
+.ch-sphere{position:fixed;left:12px;bottom:120px;z-index:3200;width:54px;height:54px;border-radius:50%;
+  background:linear-gradient(160deg,#5c6bff,#8b5cf6);color:#fff;display:flex;align-items:center;justify-content:center;
+  font-size:22px;box-shadow:0 6px 18px rgba(30,30,60,.38);cursor:grab;touch-action:none;user-select:none;
+  -webkit-user-select:none}
+.ch-sphere[hidden]{display:none!important}
+.ch-sphere-ic{line-height:1;filter:drop-shadow(0 1px 1px rgba(0,0,0,.35))}
+.ch-sphere-n{position:absolute;top:-3px;right:-3px;min-width:18px;height:18px;border-radius:9px;background:#ff4d6d;
+  color:#fff;font-size:11px;line-height:18px;text-align:center;padding:0 4px;box-sizing:border-box}
+.ch-pop{position:fixed;z-index:3300;right:12px;bottom:186px;width:min(94vw,392px);height:min(72vh,520px);
+  display:flex;flex-direction:column;background:rgba(24,24,30,.97);border:1px solid rgba(255,255,255,.12);
+  border-radius:16px;box-shadow:0 18px 50px rgba(0,0,0,.5);overflow:hidden}
+.ch-pop[hidden]{display:none!important}
+.ch-pop-head{display:flex;align-items:center;gap:6px;padding:7px 10px;border-bottom:1px solid rgba(255,255,255,.08);flex:0 0 auto}
+.ch-pop-title{flex:1;font-size:13px;font-weight:600;color:#eee;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ch-pop-acts{display:flex;gap:5px}
+.ch-pop-ico{width:26px;height:26px;border-radius:50%;border:none;background:rgba(255,255,255,.1);color:#ddd;
+  font-size:13px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.ch-pop-body{flex:1 1 auto;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:8px}
+.ch-pop-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.ch-pop-cell{position:relative;aspect-ratio:1/1;border-radius:8px;overflow:hidden;background:#2a2a33;cursor:pointer}
+.ch-pop-cell img{width:100%;height:100%;object-fit:cover;display:block}
+.ch-pop-cell-img{aspect-ratio:1/1}
+.ch-pop-n{position:absolute;right:3px;bottom:3px;background:rgba(0,0,0,.62);color:#fff;font-size:10px;
+  padding:1px 5px;border-radius:8px}
+.ch-pop-anim{position:absolute;left:3px;top:3px}
+.ch-pop-ext{position:absolute;right:3px;top:3px;background:rgba(255,171,0,.9);color:#111;font-size:10px;
+  padding:1px 4px;border-radius:6px}
+.ch-pop-tip{padding:18px 8px;font-size:12px;line-height:1.65;color:#bbb;text-align:center}
+@media (max-width:480px){
+  .ch-pop{right:8px;left:8px;width:auto;bottom:150px;height:min(70vh,500px)}
+  .ch-sphere{width:50px;height:50px;font-size:20px;left:10px;bottom:96px}
+}
+
+/* 1.7.7 图库：选择删除 */
+.ch-gal-sel{outline:2px solid #ff4d6d;outline-offset:-2px}
+.ch-gal-chk{position:absolute;left:5px;top:5px;width:20px;height:20px;border-radius:50%;
+  background:#ff4d6d;color:#fff;font-size:12px;line-height:20px;text-align:center;z-index:4}
+.ch-gal-chk[hidden]{display:none!important}
+.ch-btn-danger{background:#e5484d;color:#fff;border-color:#e5484d}
+.ch-btn-danger:hover{background:#cf3b40}
+.ch-btn-danger[disabled]{opacity:.5}
+.ch-pop-ico[hidden]{display:none!important}
+.ch-pop-back{background:rgba(255,255,255,.14)}

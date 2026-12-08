@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.7.6';
+var VERSION = '1.7.7';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次改了正文图片的处理（抽出地址、留 Markdown、写进 gallery），
 // 所以 1.6.3 只让蜜丝来源的卡按新规则重写一遍。
@@ -273,6 +273,19 @@ function migrateDB() {
     DB.v = 2;
     flushDBNow();
     log('记录库迁移到 v2：图片计数按新口径重算');
+  }
+  if (Number(DB.v) < 3) {
+    // v3：头像的本地副本 / 封面也被算成插图过。
+    // 只有「算出来有图」的才需要重算；本来 0 的直接认账，别让 500 张卡白读一遍。
+    Object.keys(DB.items).forEach(function (k) {
+      var r = DB.items[k];
+      if (!r) return;
+      if (Number(r.imgCount) > 0) { r.imgChecked = false; r.imgVer = 0; }
+      else { r.imgChecked = true; r.imgVer = 3; r.imgCount = 0; }
+    });
+    DB.v = 3;
+    flushDBNow();
+    log('记录库迁移到 v3：只重算「说有图」的那些，头像副本不再算插图');
   }
 }
 
@@ -1748,6 +1761,11 @@ function cardImageList(card, mapped) {
     return String(u || '').trim().split('?')[0].split('#')[0];
   }
   function decode(s) { try { return decodeURIComponent(String(s || '')); } catch (e) { return String(s || ''); } }
+  // 去目录、去扩展名后的「主名」：头像的本地副本常常换了扩展名（.gif → .png），
+  // 光比文件名对不上，比主名才稳。
+  function stem(s) {
+    return String(s || '').replace(/^.*?[\\\/]/, '').replace(/\.(png|jpe?g|webp|gif|avif|bmp)(?:\.[a-z0-9]+)?$/i, '').toLowerCase();
+  }
   function markAvatar(u) {
     var s = norm(u);
     if (!s) return;
@@ -1755,8 +1773,21 @@ function cardImageList(card, mapped) {
     avatars[s.split('/').pop().toLowerCase()] = 1;
     avatars[decode(s).toLowerCase()] = 1;
     avatars[decode(s.split('/').pop()).toLowerCase()] = 1;
+    var st = stem(decode(s));
+    if (st && st.length > 3) avatars['#' + st] = 1;
   }
   markAvatar(mapped && mapped.meta && mapped.meta.avatarUrl);
+  // 卡本身的头像字段（/api/characters 返回的是 top-level avatar 文件名）：
+  // 之前没登记这个，结果「我们写进清单的头像副本」被当成插图，图库里一堆头像。
+  markAvatar(card && card.avatar);
+  markAvatar(d.avatar);
+  markAvatar(d.avatarUrl);
+  markAvatar(mapped && mapped.avatar);
+  if (exts.cardharbor) {
+    markAvatar(exts.cardharbor.avatar);
+    markAvatar(exts.cardharbor.avatarUrl);
+    markAvatar(exts.cardharbor.cover);
+  }
   ['missai', 'soulai', 'chub', 'meimo'].forEach(function (k) {
     var e = exts[k];
     if (!e) return;
@@ -1781,6 +1812,8 @@ function cardImageList(card, mapped) {
     var n = norm(u);
     var base = n.split('/').pop().toLowerCase();
     if (avatars[n.toLowerCase()] || avatars[base] || avatars[decode(n).toLowerCase()] || avatars[decode(base)]) return;   // 头像不要
+    var st = stem(decode(n));
+    if (st && avatars['#' + st]) return;   // 头像换了扩展名 / 换了目录的副本
     if (seen[n]) return;
     seen[n] = 1;
     out.push({ url: u, kind: kind || '', alt: alt || '', src: src || '', local: !!local });
@@ -1990,9 +2023,9 @@ function swapUrlsFuzzy(text, map) {
   });
   if (!Object.keys(byBase).length) return s;
   return s.replace(/https?:\/\/[^\s"'<>()\\\]\u3000-\u303f，。！？；：、]+/gi, function (m) {
-    if (map[m]) return map[m];
+    if (Object.prototype.hasOwnProperty.call(map, m)) return map[m];
     var b = urlBaseName(m);
-    return (b && byBase[b]) ? byBase[b] : m;
+    return (b && byBase[b] !== undefined) ? byBase[b] : m;
   });
 }
 
@@ -4546,6 +4579,10 @@ async function buildCardForItem(item) {
       url: siteUrlOf(item),
       at: Date.now()
     });
+    // 记住头像的原地址：图库判断「哪些图是头像」时靠它，动图头像换了扩展名的副本也能认出来
+    try {
+      if (mapped.meta && mapped.meta.avatarUrl) d0.extensions.cardharbor.avatarUrl = String(mapped.meta.avatarUrl);
+    } catch (eAv) { /* ignore */ }
   } catch (e) { /* ignore */ }
   return mapped;
 }
@@ -6081,6 +6118,8 @@ function installWandEntry() {
 }
 
 // 返回 true 表示宿主有魔法棒，能挂上去（挂上之后自造的按钮就隐藏）
+// 注意：绝不能劫持魔法棒的点击 —— 那个菜单里还有别的扩展的入口，
+// 拦下来会让其他扩展完全进不去。只往菜单里插一条我们自己的项。
 function bindHostWand() {
   if (!hostWandEl()) return false;
   try { installWandEntry(); } catch (e) { /* 菜单还没建好也没关系，稍后再试 */ }
@@ -6090,31 +6129,21 @@ function bindHostWand() {
       var t = e.target;
       if (!t || !t.closest) return;
       if (!t.closest('#extensionsMenuButton')) return;
+      // 原生菜单照常弹出（其它扩展的入口都在里面），只是保证我们的项在里面
       try { installWandEntry(); } catch (e0) { /* ignore */ }
-      if (cfg && cfg.wandDirect === false) return;   // 关掉就直接弹原生菜单
-      try { e.preventDefault(); e.stopPropagation(); } catch (e0) { /* ignore */ }
-      hideHostMenu();
-      toggleDrawer(!UI.open);
     }, true);
   }
   return true;
 }
 
-// 左下角入口：宿主有魔法棒就挂魔法棒，没有才退回到自造的小按钮
+// 入口：原生魔法棒（只插一条菜单项，不劫持）+ 左下角悬浮球（图库浮窗）
 function bindWand() {
-  var hasHost = bindHostWand();
+  bindHostWand();
   var w = $('ch-wand');
-  if (!w) { bindMini(); return; }
-  w.hidden = !!hasHost || (cfg && cfg.showWand === false);
-  if (!w.__chBound) {
-    w.__chBound = true;
-    w.addEventListener('click', function (e) {
-      e.preventDefault();
-      e.stopPropagation();
-      toggleDrawer(!UI.open);
-    });
+  if (w) {
+    w.hidden = true;   // 自造按钮不再出现，入口统一交给悬浮球 / 原生菜单
   }
-  bindMini();
+  bindSphere();
 }
 
 // --------------------------------- 小窗 -----------------------------------
@@ -6200,64 +6229,21 @@ function bindMini() {
   });
 }
 
-// 小窗内容：最近一张带图的记录，横向铺缩略（静帧，动图只显示第一帧）
+// 旧的小窗已换成「悬浮球 + 浮窗」：这里只负责把球上的数字刷新一下，
+// 并把残留的小窗永久藏起来（老用户升级后不会再看到两个入口）。
 async function refreshMini(force) {
   var box = $('ch-mini');
-  if (!box) return;
-  if (!cfg || cfg.showMini === false || cfg.miniHidden) { box.hidden = true; return; }
-  if (UI.open) { box.hidden = true; return; }
-  var recs = allRecs().filter(function (r) { return Number(r.imgCount) > 0 && r.avatar; });
-  if (!recs.length) {
-    box.hidden = true;
-    if (force) flash('还没有带图的卡，小窗先不显示', 2600, 'info');
-    return;
+  if (box) box.hidden = true;
+  var fab = ensureSphere();
+  if (fab) fab.hidden = !!(cfg && cfg.showMini === false);
+  var badge = document.getElementById('ch-sphere-n');
+  if (badge) {
+    var n = popCards().length;
+    badge.textContent = n ? String(n) : '';
+    badge.hidden = !n;
   }
-  recs.sort(function (a, b) { return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0); });
-  var rec = recs[0];
-  var key = recKey(rec.site, rec.id);
-  if (!force && MINI_STATE.key === key && MINI_STATE.imgs.length) { box.hidden = false; return; }
-  if (MINI_STATE.busy) return;
-  MINI_STATE.busy = true;
-  try {
-    var ch = null;
-    try { ch = await fetchCharacterFull(rec.avatar); } catch (e) { ch = null; }
-    var d = ch ? cardDataOf(ch) : null;
-    var imgs = d ? cardImageList({ data: d }, null) : [];
-    if (!imgs.length) { box.hidden = true; return; }
-    MINI_STATE.key = key;
-    MINI_STATE.imgs = imgs;
-    MINI_STATE.at = Date.now();
-    var title = $('ch-mini-title');
-    if (title) title.textContent = '《' + clip(String(rec.name || ''), 10) + '》 ' + imgs.length + ' 张';
-    var strip = $('ch-mini-strip');
-    if (strip) {
-      strip.innerHTML = '';
-      var cap = Math.min(imgs.length, 40);   // 小窗不铺太多，翻图库页有全量
-      for (var i = 0; i < cap; i++) {
-        (function (idx) {
-          var im = imgs[idx];
-          var tile = el('div', 'ch-mini-thumb');
-          var pic = document.createElement('img');
-          pic.loading = 'lazy';
-          pic.decoding = 'async';
-          pic.alt = '';
-          paintThumb(pic, im.url);
-          tile.appendChild(pic);
-          tile.addEventListener('click', function (e) {
-            e.stopPropagation();
-            openMiniViewer(imgs, idx);
-          });
-          strip.appendChild(tile);
-        })(i);
-      }
-    }
-    box.hidden = false;
-  } catch (e) {
-    warn('小窗读图失败', e);
-    box.hidden = true;
-  } finally {
-    MINI_STATE.busy = false;
-  }
+  if (force && SPHERE.open) { try { renderPop(); } catch (e) { /* ignore */ } }
+  return;
 }
 
 // 小窗里点图 → 大图（可以左右滑）
@@ -6270,6 +6256,224 @@ function openMiniViewer(imgs, idx) {
   mask.addEventListener('click', function (e) { if (e.target === mask) mask.remove(); });
   document.body.appendChild(mask);
   openViewer(mask, list, idx);
+}
+// --------------------------- 悬浮球 + 图库浮窗 ------------------------------
+// 入口是一个小球：点一下弹出浮窗。浮窗第一层是「有内置图片的角色卡」头像网格
+// （4×4 大小），点某个头像进第二层看这张卡里的全部内置图片，点图片放大。
+var SPHERE = { open: false, level: 'cards', rec: null, cache: {}, drag: null };
+var SPHERE_POS_KEY = 'card-harbor.sphere.v1';
+
+function spherePos() {
+  try {
+    var raw = window.localStorage.getItem(SPHERE_POS_KEY);
+    if (!raw) return null;
+    var p = JSON.parse(raw);
+    if (p && typeof p.x === 'number' && typeof p.y === 'number') return p;
+  } catch (e) { /* ignore */ }
+  return null;
+}
+
+function applySpherePos(pos) {
+  var fab = document.getElementById('ch-sphere');
+  if (!fab || !pos) return;
+  var w = fab.offsetWidth || 54;
+  var h = fab.offsetHeight || 54;
+  var x = clamp(pos.x, 2, Math.max(2, window.innerWidth - w - 2));
+  var y = clamp(pos.y, 2, Math.max(2, window.innerHeight - h - 2));
+  fab.style.left = x + 'px';
+  fab.style.top = y + 'px';
+  fab.style.bottom = 'auto';
+}
+
+function ensureSphere() {
+  var fab = document.getElementById('ch-sphere');
+  if (fab) return fab;
+  fab = el('div', 'ch-sphere');
+  fab.id = 'ch-sphere';
+  fab.title = '图库：点开看看哪些卡带内置图';
+  var ic = el('span', 'ch-sphere-ic', '🖼');
+  fab.appendChild(ic);
+  var n = el('span', 'ch-sphere-n');
+  n.id = 'ch-sphere-n';
+  fab.appendChild(n);
+  document.body.appendChild(fab);
+  return fab;
+}
+
+function bindSphere() {
+  var fab = ensureSphere();
+  if (!fab) return;
+  var saved = spherePos();
+  if (saved) applySpherePos(saved);
+  if (fab.__chBound) return;
+  fab.__chBound = true;
+  fab.addEventListener('pointerdown', function (ev) {
+    if (ev.button !== undefined && ev.button !== 0) return;
+    var r = fab.getBoundingClientRect();
+    SPHERE.drag = { id: ev.pointerId, sx: ev.clientX, sy: ev.clientY, ox: r.left, oy: r.top, moved: false };
+    try { fab.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+  });
+  fab.addEventListener('pointermove', function (ev) {
+    var d = SPHERE.drag;
+    if (!d || ev.pointerId !== d.id) return;
+    var dx = ev.clientX - d.sx, dy = ev.clientY - d.sy;
+    if (!d.moved && (Math.abs(dx) + Math.abs(dy)) < 8) return;
+    d.moved = true;
+    applySpherePos({ x: d.ox + dx, y: d.oy + dy });
+    if (ev.cancelable) ev.preventDefault();
+  });
+  fab.addEventListener('pointerup', function (ev) {
+    var d = SPHERE.drag;
+    if (!d) return;
+    SPHERE.drag = null;
+    try { fab.releasePointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+    if (d.moved) {
+      var r = fab.getBoundingClientRect();
+      try { window.localStorage.setItem(SPHERE_POS_KEY, JSON.stringify({ x: Math.round(r.left), y: Math.round(r.top) })); } catch (e) { /* ignore */ }
+      return;
+    }
+    togglePop();
+  });
+  fab.addEventListener('pointercancel', function () { SPHERE.drag = null; });
+  window.addEventListener('resize', function () { var p = spherePos(); if (p) applySpherePos(p); });
+  refreshMini();
+}
+
+function ensurePop() {
+  var pop = document.getElementById('ch-pop');
+  if (pop) return pop;
+  pop = el('div', 'ch-pop');
+  pop.id = 'ch-pop';
+  pop.hidden = true;
+  pop.innerHTML = '<div class="ch-pop-head">'
+    + '<button class="ch-pop-ico" id="ch-pop-back" title="返回卡片列表" hidden>‹</button>'
+    + '<div class="ch-pop-title" id="ch-pop-title">图库</div>'
+    + '<div class="ch-pop-acts">'
+    + '<button class="ch-pop-ico" id="ch-pop-expand" title="展开到图库页">⛶</button>'
+    + '<button class="ch-pop-ico" id="ch-pop-close" title="收起">✕</button>'
+    + '</div></div>'
+    + '<div class="ch-pop-body" id="ch-pop-body"></div>';
+  document.body.appendChild(pop);
+  pop.querySelector('#ch-pop-close').addEventListener('click', function (e) { e.stopPropagation(); togglePop(false); });
+  pop.querySelector('#ch-pop-expand').addEventListener('click', function (e) {
+    e.stopPropagation();
+    togglePop(false);
+    toggleDrawer(true);
+    switchTab('lib');
+  });
+  pop.querySelector('#ch-pop-back').addEventListener('click', function (e) {
+    e.stopPropagation();
+    SPHERE.level = 'cards';
+    renderPop();
+  });
+  return pop;
+}
+
+function togglePop(force) {
+  var pop = ensurePop();
+  var want = (force === undefined) ? !SPHERE.open : !!force;
+  SPHERE.open = want;
+  pop.hidden = !want;
+  if (want) {
+    if (UI.open) toggleDrawer(false);
+    SPHERE.level = 'cards';
+    renderPop();
+  }
+}
+
+function popCards() {
+  var recs = allRecs().filter(function (r) { return r.avatar && Number(r.imgCount) > 0 && !!r.imgChecked && Number(r.imgVer) === IMG_RULE_VER; });
+  recs.sort(function (a, b) { return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0); });
+  return recs;
+}
+
+// 第一层：卡片头像 4 列网格，可上下滑动
+function renderPopCards(body) {
+  body.innerHTML = '';
+  var recs = popCards();
+  var title = document.getElementById('ch-pop-title');
+  var back = document.getElementById('ch-pop-back');
+  if (back) back.hidden = true;
+  if (title) title.textContent = recs.length ? ('图库 · ' + recs.length + ' 张卡') : '图库';
+  if (!recs.length) {
+    body.appendChild(el('div', 'ch-pop-tip', '还没有带内置图片的角色卡。导入带插图的卡后，这里会出现卡的头像，点进去看大图。'));
+    return;
+  }
+  var grid = el('div', 'ch-pop-grid');
+  recs.forEach(function (rec) {
+    var cell = el('div', 'ch-pop-cell');
+    var img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = '';
+    img.src = avatarThumbUrl(rec.avatar);
+    img.onerror = function () { img.src = '/characters/' + encodeURIComponent(String(rec.avatar || '')); };
+    cell.appendChild(img);
+    cell.appendChild(el('span', 'ch-pop-n', String(rec.imgCount)));
+    cell.title = rec.name || '';
+    cell.addEventListener('click', function () { openPopCard(rec); });
+    grid.appendChild(cell);
+  });
+  body.appendChild(grid);
+}
+
+// 第二层：这张卡里的内置图片 4 列网格，可上下滑动；点图放大
+async function openPopCard(rec) {
+  SPHERE.level = 'imgs';
+  SPHERE.rec = rec;
+  renderPop();
+}
+
+async function renderPopImgs(body) {
+  var rec = SPHERE.rec;
+  if (!rec) { SPHERE.level = 'cards'; renderPop(); return; }
+  body.innerHTML = '';
+  var back = document.getElementById('ch-pop-back');
+  if (back) back.hidden = false;
+  var title = document.getElementById('ch-pop-title');
+  if (title) title.textContent = '《' + clip(String(rec.name || ''), 10) + '》';
+  var key = recKey(rec.site, rec.id);
+  var tip = el('div', 'ch-pop-tip', '正在读图片清单…');
+  body.appendChild(tip);
+  var imgs = SPHERE.cache[key];
+  if (!imgs) {
+    try {
+      var ch = await fetchCharacterFull(rec.avatar);
+      var d = ch ? cardDataOf(ch) : null;
+      imgs = d ? cardImageList({ data: d, avatar: rec.avatar }, null) : [];
+    } catch (e) { imgs = []; }
+    SPHERE.cache[key] = imgs;
+  }
+  if (SPHERE.level !== 'imgs' || SPHERE.rec !== rec) return;   // 期间切走了就别画
+  if (tip.parentNode) tip.remove();
+  if (!imgs.length) {
+    body.appendChild(el('div', 'ch-pop-tip', '这张卡里没有找到内置图片（只有头像）。'));
+    return;
+  }
+  if (title) title.textContent = '《' + clip(String(rec.name || ''), 10) + '》 ' + imgs.length + ' 张';
+  var grid = el('div', 'ch-pop-grid');
+  imgs.forEach(function (im, idx) {
+    var cell = el('div', 'ch-pop-cell ch-pop-cell-img');
+    var img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = '';
+    paintThumb(img, im.url, function (t) {
+      if (t && t.a) { var b = el('span', 'ch-gal-anim ch-pop-anim', '动'); cell.appendChild(b); }
+    });
+    cell.appendChild(img);
+    if (!im.local) { var w = el('span', 'ch-pop-ext', '外'); cell.appendChild(w); }
+    cell.addEventListener('click', function () { openMiniViewer(imgs, idx); });
+    grid.appendChild(cell);
+  });
+  body.appendChild(grid);
+}
+
+function renderPop() {
+  var body = document.getElementById('ch-pop-body');
+  if (!body) return;
+  if (SPHERE.level === 'imgs') renderPopImgs(body);
+  else renderPopCards(body);
 }
 
 function buildUI() {
@@ -6829,7 +7033,8 @@ function updateSelInfo() {
   var info = $('ch-selinfo');
   if (info) info.textContent = n ? ('已选 ' + n + ' 张') : '点卡片勾选';
   var btn = $('ch-import-sel');
-  if (btn) btn.disabled = !n || UI.busy;
+  // 导入进行中也不锁按钮：此时点它 = 把新勾选的卡追加进队列
+  if (btn) btn.disabled = IMP.running ? false : (!n || UI.busy);
   var all = $('ch-sel-all');
   if (all) all.disabled = !(UI.items && UI.items.length) || UI.busy;
   var none = $('ch-sel-none');
@@ -6947,6 +7152,13 @@ async function doImportById() {
 }
 
 async function importerOne(it) {
+  if (IMP.running) {
+    var k1 = itemKey(it);
+    if (!IMP.queued[k1]) { IMP.queued[k1] = 1; IMP.queue.push(it); saveJob(IMP.queue); flash('已加入队列：《' + esc(it.name) + '》', 2600, 'info'); }
+    else flash('这张卡已经在队列里了', 2200, 'info');
+    syncImportBtn();
+    return;
+  }
   if (UI.busy) return;
   if (cfg.skipConfirm !== true) {
     var yes = await askConfirm({
@@ -6982,12 +7194,54 @@ async function importerOne(it) {
   try { refreshMini(true); } catch (eM) { /* ignore */ }
 }
 
+// 导入队列：正在导入时再点「导入选中」只会往队列里追加，按钮不锁死。
+var IMP = { running: false, queue: [], queued: {}, done: 0, stats: null };
+
+function impTotal() { return IMP.done + IMP.queue.length; }
+
+function syncImportBtn() {
+  var btn = $('ch-import-sel');
+  if (!btn) return;
+  if (IMP.running) {
+    btn.classList.add('ch-btn-busy');
+    btn.textContent = '导入中 ' + IMP.done + '/' + impTotal() + '（可继续加）';
+    btn.disabled = false;
+  } else {
+    btn.classList.remove('ch-btn-busy');
+    if (btn.getAttribute('data-label')) btn.textContent = btn.getAttribute('data-label');
+    else btn.textContent = '导入选中';
+  }
+}
+
 async function importSelection() {
   var keys = Object.keys(UI.selected).filter(function (k) { return UI.selected[k]; });
   if (!keys.length) { flash('先勾选要导入的卡片', 2600, 'warn'); return; }
-  if (UI.busy) return;
   var items = keys.map(function (k) { return UI.itemMap[k]; }).filter(Boolean);
   if (!items.length) { flash('选中的卡片已不在列表里，请重新勾选', 2800, 'warn'); return; }
+
+  // 正在导入：不打断，只是往队列尾巴追加（用户可以去翻下一页继续挑）
+  if (IMP.running) {
+    var added = 0;
+    if (!IMP.queued) IMP.queued = {};
+    items.forEach(function (it) {
+      var k = itemKey(it);
+      if (IMP.queued[k]) return;
+      IMP.queued[k] = 1;
+      IMP.queue.push(it);
+      UI.selected[k] = false;
+      added++;
+    });
+    if (added) {
+      saveJob(IMP.queue);
+      syncImportBtn();
+      flash('已加入队列 ' + added + ' 张，前面还有 ' + (impTotal()) + ' 张，导完会自动接着来', 3200, 'info');
+    } else {
+      flash('这些卡已经在队列里了', 2400, 'info');
+    }
+    updateSelInfo();
+    return;
+  }
+
   var names = items.slice(0, 5).map(function (x) { return '《' + esc(x.name) + '》'; }).join('、');
   if (items.length > 5) names += '　等 ' + items.length + ' 张';
   if (cfg.skipConfirm !== true) {
@@ -6999,20 +7253,62 @@ async function importSelection() {
     });
     if (!yesAll) return;
   }
+  IMP.queued = {};
+  IMP.queue = [];
+  items.forEach(function (it) {
+    var k = itemKey(it);
+    if (IMP.queued[k]) return;
+    IMP.queued[k] = 1;
+    IMP.queue.push(it);
+  });
   // 队列先落盘：中途退出/被杀，下次打开能接着导剩下的
-  saveJob(items);
+  saveJob(IMP.queue);
   try { flushDB(); } catch (eJ) { /* ignore */ }
-  var total = items.length;
+  runImportQueue();
+}
+
+async function runImportQueue() {
+  if (IMP.running) return;
+  IMP.running = true;
   UI.busy = true;
-  setImportBtnBusy(true, '导入中…');
+  IMP.done = 0;
+  IMP.stats = { created: 0, updated: 0, skip: 0, error: 0 };
+  syncImportBtn();
   updateSelInfo();
-  var stats = { created: 0, updated: 0, skip: 0, error: 0 };
-  showProgress(0, total, '开始导入 ' + total + ' 张…');
-  flash('开始导入 ' + total + ' 张卡', 2000, 'info');
+  showProgress(0, impTotal(), '开始导入 ' + impTotal() + ' 张…');
+  flash('开始导入 ' + impTotal() + ' 张卡（导入中可以继续挑，会排进队列）', 2600, 'info');
   // 先把角色库读一次进缓存，后面靠增量写入（registerCharCache）维持，不再每张卡整库重拉
   try { await library(true); } catch (e0) { /* 读不到就让 resolveDup 自己处理 */ }
+  try {
+    while (IMP.queue.length) {
+      var batch = IMP.queue.splice(0, IMP.queue.length);
+      await importBatch(batch);
+      if (IMP.queue.length) flash('队列还有 ' + IMP.queue.length + ' 张，继续导…', 2400, 'info');
+    }
+  } finally {
+    IMP.running = false;
+    UI.busy = false;
+    syncImportBtn();
+    setImportBtnBusy(false);
+    updateSelInfo();
+    clearJob();
+    flushDB();
+  }
+  var healed = 0;
+  try { healed = await healEmptyAvatars(); } catch (e3) { /* ignore */ }
+  var st = IMP.stats || { created: 0, updated: 0, skip: 0, error: 0 };
+  var summary = '完成：新建 ' + st.created + '，更新 ' + st.updated + '，跳过 ' + st.skip + (st.error ? ('，失败 ' + st.error) : '');
+  if (healed) summary += '，补绑头像 ' + healed;
+  setStatus(summary, st.error ? 'error' : '');
+  flash(summary, 5200, st.error ? 'error' : 'success');
+  hideProgress(7000);
+}
+
+async function importBatch(items) {
+  var total0 = IMP.done + items.length + IMP.queue.length;
   var cursor = 0;
   var doneCount = 0;
+  var stats = IMP.stats;
   var CONC = Math.max(1, Math.min(4, Number(cfg.importConcurrency) || 3));
 
   async function worker() {
@@ -7034,38 +7330,22 @@ async function importSelection() {
         ? { kind: r.status === 'skip' ? 'warn' : 'ok', text: r.msg }
         : { kind: 'err', text: '失败：' + clip(r.msg, 20) };
       if (r.ok) UI.selected[key] = false;
-      if (r.ok) dropJobItem(it.site, it.id);
+      if (r.ok) { dropJobItem(it.site, it.id); if (IMP.queued) delete IMP.queued[key]; }
       refreshRowBadge(key);
       updateSelInfo();
       doneCount++;
-      // 每导完几张就落一次盘：中途被杀/退出，已完成的记录不会白导
+      IMP.done++;
       if (doneCount % 4 === 0) { try { flushDB(); } catch (e4) { /* ignore */ } }
-      var tip = '已完成 ' + doneCount + '/' + total + '：《' + (it.name || '') + '》';
-      showProgress(doneCount, total, tip);
+      var tip = '已完成 ' + IMP.done + '/' + total0 + '：《' + (it.name || '') + '》';
+      showProgress(IMP.done, total0, tip);
       setStatus(tip);
+      syncImportBtn();
     }
   }
 
   var runners = [];
   for (var w = 0; w < Math.min(CONC, items.length); w++) runners.push(worker());
   await Promise.all(runners);
-
-  UI.busy = false;
-  setImportBtnBusy(false);
-  updateSelInfo();
-  clearJob();
-  flushDB(); // 整批立即落盘，避免用户导入完马上退出丢掉台账
-  // 新卡已经直接塞进前端列表（pushCtxChar），这里不再整库重拉：
-  // 手机上 getCharacters 会把几十 MB 全量解析一遍，正是「完成时卡很久」的根源。
-  // 列表新鲜了：把还没绑上头像的记录补绑一次（显示「无卡」的都在这批里修掉）
-  var healed = 0;
-  try { healed = await healEmptyAvatars(); } catch (e3) { /* ignore */ }
-  var summary = '完成：新建 ' + stats.created + '，更新 ' + stats.updated + '，跳过 ' + stats.skip + (stats.error ? ('，失败 ' + stats.error) : '');
-  if (healed) summary += '，补绑头像 ' + healed;
-  setStatus(summary, stats.error ? 'error' : '');
-  showProgress(total, total, summary);
-  flash(summary, 5200, stats.error ? 'error' : 'success');
-  hideProgress(7000);
 }
 
 // ------------------------------- 记录 = 角色卡管理 ------------------------
@@ -7343,45 +7623,105 @@ async function openChatWith(rec) {
 // 图片本身存在 user/images/<imgDir>/，用户也可以直接去那个目录看文件。
 var LIB_COUNT_BUSY = false;
 var LIB_HYDRATE = { at: 0, done: 0 };
-var IMG_RULE_VER = 2;   // 计数口径版本：1=旧（会把头像算进来）2=只算真插图
+var IMG_RULE_VER = 3;   // 计数口径版本：1=旧（会把头像算进来）2=只算真插图 3=连「头像副本/封面」一起排除
 
-// 图库页：老记录没有 imgCount 时，按卡片实际内容补算一次（卡里四个来源的图都算）
 async function hydrateLibCounts() {
   if (LIB_COUNT_BUSY) return;
-  if (Date.now() - LIB_HYDRATE.at < 4000) return;   // 别连环触发，把读卡串成慢队列
-  if (LIB_HYDRATE.done >= 80) return;               // 单次会话最多补 80 张，剩下的下次开图库再补
-  LIB_HYDRATE.at = Date.now();
   LIB_COUNT_BUSY = true;
-  var changed = false;
   try {
-    var todo = allRecs().filter(function (r) { return r.avatar && (!r.imgChecked || Number(r.imgVer) !== IMG_RULE_VER); }).slice(0, 10);
-    for (var i = 0; i < todo.length; i++) {
-      var rec = todo[i];
-      try {
-        var ch = await fetchCharacterFullLight(rec.avatar);
-        var d = ch ? cardDataOf(ch) : null;
-        // 只算「非头像」的图：有些卡把头像地址也写进了正文，会把数量算成 1
-        var imgs0 = d ? cardImageList({ data: d }, null) : [];
-        var avKey = String(rec.avatar || '').replace(/^.*?[\\\/]/g, '').replace(/\.(png|jpe?g|webp|gif)$/i, '').toLowerCase();
-        var real = imgs0.filter(function (im) {
-          var u = String((im && im.url) || '').toLowerCase();
-          return !(avKey && avKey.length > 4 && u.indexOf(avKey) >= 0);
-        });
-        rec.imgCount = real.length;
-        rec.imgLocalized = real.filter(function (x) { return x.local; }).length;
-      } catch (e) {
-        rec.imgCount = Number(rec.imgCount) || 0;
-      }
-      rec.imgChecked = true;
-      rec.imgVer = IMG_RULE_VER;
-      LIB_HYDRATE.done++;
-      putRec(rec);
-      changed = true;
+    while (UI.tab === 'lib') {
+      var todo = allRecs().filter(function (r) {
+        return r.avatar && (!r.imgChecked || Number(r.imgVer) !== IMG_RULE_VER);
+      }).slice(0, 8);
+      if (!todo.length) break;
+      var got = await Promise.all(todo.map(function (rec) {
+        return (async function () {
+          try {
+            var ch = await fetchCharacterFullLight(rec.avatar);
+            var d = ch ? cardDataOf(ch) : null;
+            var imgs0 = d ? cardImageList({ data: d, avatar: rec.avatar }, null) : [];
+            rec.imgCount = imgs0.length;
+            rec.imgLocalized = imgs0.filter(function (x) { return x.local; }).length;
+          } catch (e) {
+            rec.imgCount = Number(rec.imgCount) || 0;
+          }
+          rec.imgChecked = true;
+          rec.imgVer = IMG_RULE_VER;
+          putRec(rec);
+          return rec;
+        })();
+      }));
+      got.forEach(function (rec) { try { updateLibRow(rec); } catch (e) { /* ignore */ } });
+      try { renderLibStatus(); } catch (e) { /* ignore */ }
+      if (String(cfg && cfg.debug) === '1') log('图库补算 ' + got.length + ' 张');
     }
   } finally {
     LIB_COUNT_BUSY = false;
+    try { flushDBNow(); } catch (e) { /* ignore */ }
+    if (UI.tab === 'lib') { try { renderLibStatus(); } catch (e) { /* ignore */ } }
   }
-  if (changed && UI.tab === 'lib') renderLib();
+}
+
+function libKnown(rec) {
+  return !!rec && Number(rec.imgCount) > 0 && !!rec.imgChecked && Number(rec.imgVer) === IMG_RULE_VER;
+}
+function libPending(rec) {
+  return !!rec && !!rec.avatar && (!rec.imgChecked || Number(rec.imgVer) !== IMG_RULE_VER);
+}
+
+function renderLibStatus() {
+  var status = $('ch-lib-status');
+  if (!status) return;
+  var recs = allRecs();
+  var known = recs.filter(libKnown).length;
+  var pend = recs.filter(libPending).length;
+  status.textContent = '共 ' + known + ' 张卡带内置图'
+    + (pend ? (' · 正在检测 ' + pend + ' 张…') : '')
+    + ' · 目录 ' + imgLibDir() + '/';
+  // 悬浮球上的数字跟着列表走
+  var badge = document.getElementById('ch-sphere-n');
+  if (badge) { badge.textContent = known ? String(known) : ''; badge.hidden = !known; }
+}
+
+function libRow(rec, mode) {
+  var row = el('div', 'ch-card ch-lib-row');
+  row.setAttribute('data-key', recKey(rec.site, rec.id));
+  var av = el('div', 'ch-cover ch-cover-lib');
+  if (rec.avatar) {
+    var img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.src = avatarThumbUrl(rec.avatar);
+    img.onerror = function () { img.src = '/characters/' + encodeURIComponent(String(rec.avatar)); };
+    av.appendChild(img);
+  }
+  row.appendChild(av);
+  var main = el('div', 'ch-card-main');
+  main.appendChild(el('div', 'ch-card-name', rec.name || '(未命名)'));
+  main.appendChild(el('div', 'ch-card-meta', sourceLabel(rec) + ' · 图 ' + (Number(rec.imgCount) || 0) + ' 张'));
+  row.appendChild(main);
+  var acts = el('div', 'ch-card-acts');
+  var view = el('button', 'ch-btn ch-btn-mini ch-btn-primary', '看图');
+  view.addEventListener('click', function (e) { e.stopPropagation(); openGalleryDialog(rec); });
+  acts.appendChild(view);
+  row.appendChild(acts);
+  row.addEventListener('click', function () { openGalleryDialog(rec); });
+  return row;
+}
+
+function updateLibRow(rec) {
+  var list = $('ch-lib-list');
+  if (!list) return;
+  var key = recKey(rec.site, rec.id);
+  var rows = list.querySelectorAll('.ch-lib-row');
+  var row = null;
+  for (var i = 0; i < rows.length; i++) if (rows[i].getAttribute('data-key') === key) { row = rows[i]; break; }
+  if (row) row.remove();
+  if (libKnown(rec)) {
+    var nr = libRow(rec, 'known');
+    var first = list.querySelector('.ch-lib-row');
+    if (first) list.insertBefore(nr, first); else list.appendChild(nr);
+  }
 }
 
 function renderLib() {
@@ -7394,47 +7734,21 @@ function renderLib() {
     pathEl.innerHTML = '酒馆内路径：<code>/' + esc(web) + '/</code>'
       + (disk ? '<br>磁盘路径：<code>' + esc(disk) + '</code>' : '<br>磁盘路径暂不可用（桌面端重开一次即可读取）');
   }
-  var status = $('ch-lib-status');
-  var all = allRecs().filter(function (r) { return Number(r.imgCount) > 0; });
-  all.sort(function (a, b) { return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0); });
-  if (status) status.textContent = '共 ' + all.length + ' 张卡带正文图 · 目录 ' + imgLibDir() + '/';
-  // 图库空了：多数是记录库被系统清掉（不是没导入过），先从角色卡补一轮再画
-  if (!allRecs().length) {
-    setTimeout(function () { try { ensureDBAlive().then(function (n) { if (n) renderLib(); }); } catch (e) { /* ignore */ } }, 0);
-  }
-  // 老记录（1.7.3 之前导入的 Chub / SoulAI / 蜜丝AI 卡）没有 imgCount，后台补算几次，
-  // 每次最多读 10 张，读完自动重绘，别一次拉几百张把手机拖死。
-  var unknown = allRecs().filter(function (r) { return r.avatar && (!r.imgChecked || Number(r.imgVer) !== IMG_RULE_VER); });
-  if (unknown.length) setTimeout(function () { hydrateLibCounts(); }, 0);
+  var recs = allRecs();
+  if (!recs.length) setTimeout(function () { try { ensureDBAlive().then(function (n) { if (n) renderLib(); }); } catch (e) { /* ignore */ } }, 0);
+  var known = recs.filter(libKnown);
+  known.sort(function (a, b) { return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0); });
+  var pend = recs.filter(libPending);
+  renderLibStatus();
   list.innerHTML = '';
-  if (!all.length) {
-    var empty = el('div', 'ch-empty', '还没有带正文图的记录。导入带插图的卡后，这里会出现卡片列表；图片会存到上面的目录里。');
-    list.appendChild(empty);
-    return;
+  if (!known.length) {
+    // 别白屏：先说清楚正在检测，有图的会一条条冒出来
+    list.appendChild(el('div', 'ch-empty', pend.length
+      ? ('正在检测 ' + pend.length + ' 张卡的内置图，有图的会一条条出现在这里，不用一直等。')
+      : '还没有带内置图的角色卡。导入带插图的卡后，这里会出现卡片；图片会存到上面的目录里。'));
   }
-  all.forEach(function (rec) {
-    var row = el('div', 'ch-card ch-lib-row');
-    var av = el('div', 'ch-cover ch-cover-lib');
-    if (rec.avatar) {
-      var img = document.createElement('img');
-      img.loading = 'lazy';
-      img.src = avatarThumbUrl(rec.avatar);
-      img.onerror = function () { img.style.display = 'none'; };
-      av.appendChild(img);
-    }
-    row.appendChild(av);
-    var main = el('div', 'ch-card-main');
-    main.appendChild(el('div', 'ch-card-name', rec.name || '(未命名)'));
-    main.appendChild(el('div', 'ch-card-meta', sourceLabel(rec) + ' · 图 ' + rec.imgCount + ' 张'));
-    row.appendChild(main);
-    var acts = el('div', 'ch-card-acts');
-    var view = el('button', 'ch-btn ch-btn-mini ch-btn-primary', '看图');
-    view.addEventListener('click', function (e) { e.stopPropagation(); openGalleryDialog(rec); });
-    acts.appendChild(view);
-    row.appendChild(acts);
-    row.addEventListener('click', function () { openGalleryDialog(rec); });
-    list.appendChild(row);
-  });
+  known.forEach(function (rec) { list.appendChild(libRow(rec, 'known')); });
+  if (pend.length) setTimeout(function () { try { hydrateLibCounts(); } catch (e) { /* ignore */ } }, 0);
 }
 
 function recRow(rec) {
@@ -7825,6 +8139,18 @@ async function openGalleryDialog(rec) {
     var grid = el('div', 'ch-gal');
     // 大图查看器要能左右翻，先把「能看的」清单按原顺序整理好
     var viewList = [];
+    var DELSEL = { on: false, sel: {} };
+    var tileEls = [];
+    var acts = el('div', 'ch-dialog-actions');
+    function renderActions() { renderGalleryActions(acts, rec, ch, d, imgs, mask, DELSEL, syncSel); }
+    function syncSel() {
+      tileEls.forEach(function (t, i) {
+        t.classList.toggle('ch-gal-sel', !!DELSEL.sel[i]);
+        var k = t.querySelector('.ch-gal-chk');
+        if (k) k.hidden = !DELSEL.on;
+      });
+      renderActions();
+    }
     imgs.forEach(function (im, idx) { viewList.push({ url: im.url, alt: im.alt || ('图' + (idx + 1)), src: im.src || '', local: !!im.local }); });
     imgs.forEach(function (im, idx) {
       var tile = el('div', 'ch-gal-item');
@@ -7853,11 +8179,20 @@ async function openGalleryDialog(rec) {
       paintThumb(pic, cands[0], function (t) { if (t && t.a) badge.hidden = false; });
       pic.addEventListener('click', function (e) {
         e.stopPropagation();
+        if (DELSEL.on) {
+          DELSEL.sel[idx] = !DELSEL.sel[idx];
+          syncSel();
+          return;
+        }
         if (failed) { copyText(im.src || im.url); flash('已复制图片链接'); return; }
         openViewer(mask, viewList, idx);
       });
       tile.appendChild(pic);
       tile.appendChild(badge);
+      var chk = el('span', 'ch-gal-chk', '✓');
+      chk.hidden = true;
+      tile.appendChild(chk);
+      tileEls.push(tile);
       var foot = el('div', 'ch-gal-foot');
       var tag = im.local ? '本地' : (im.kind === 'bg' ? '背景' : (im.kind === 'md' ? '正文' : '插图'));
       if (im.localFailed) tag = '缺图';
@@ -7874,24 +8209,61 @@ async function openGalleryDialog(rec) {
       grid.appendChild(tile);
     });
     dlg.appendChild(grid);
+    syncSel();
+    dlg.appendChild(acts);
+  } else {
+    dlg.appendChild(el('div', 'ch-dialog-tip', '这张卡里没有找到可单独查看的图片。'));
+    var acts0 = el('div', 'ch-dialog-actions');
+    var acl0 = el('button', 'ch-btn ch-btn-primary', '关闭');
+    acl0.addEventListener('click', function () { mask.remove(); });
+    acts0.appendChild(acl0);
+    dlg.appendChild(acts0);
   }
 
-  var acts = el('div', 'ch-dialog-actions');
-  var missN = imgs.filter(function (x) { return !x.local || x.localFailed; }).length;
-  if (imgs.length && missN) {
-    var afix = el('button', 'ch-btn', '复查缺图（' + missN + ' 张）');
+  mask.appendChild(dlg);
+  mask.addEventListener('click', function (e) { if (e.target === mask) mask.remove(); });
+  document.body.appendChild(mask);
+}
+
+// 大图浮层：左右滑（触屏）或点两侧按钮翻页，点空白处关闭
+// 图库弹层底部按钮：普通模式是「复查缺图 / 选图删除 / 清空本卡图片 / 复制 / 关闭」，
+// 选择模式换成「删除选中（n）」+「退出选择」。
+function renderGalleryActions(acts, rec, ch, d, imgs, mask, DELSEL, syncSel) {
+  acts.innerHTML = '';
+  if (DELSEL.on) {
+    var nSel = Object.keys(DELSEL.sel).filter(function (k) { return DELSEL.sel[k]; }).length;
+    var go = el('button', 'ch-btn ch-btn-danger', nSel ? ('删除选中（' + nSel + ' 张）') : '先点选要删的图');
+    go.disabled = !nSel;
+    go.addEventListener('click', function () {
+      removeCardImages(rec, ch, d, imgs, Object.keys(DELSEL.sel).filter(function (k) { return DELSEL.sel[k]; }).map(Number));
+    });
+    acts.appendChild(go);
+    var cancel = el('button', 'ch-btn ch-btn-ghost', '退出选择');
+    cancel.addEventListener('click', function () { DELSEL.on = false; DELSEL.sel = {}; syncSel(); });
+    acts.appendChild(cancel);
+    return;
+  }
+  var missNow = imgs.filter(function (x) { return !x.local || x.localFailed; }).length;
+  if (missNow) {
+    var afix = el('button', 'ch-btn', '复查缺图（' + missNow + ' 张）');
     afix.title = '把没下载成功的图再抓一遍，抓到的会写回卡里（开场白里的外链也会一起换掉）';
     afix.addEventListener('click', function () { redownloadMissing(rec, mask, afix); });
     acts.appendChild(afix);
   }
-  if (imgs.length) {
-    var acopy = el('button', 'ch-btn ch-btn-ghost', '复制全部链接');
-    acopy.addEventListener('click', function () {
-      copyText(imgs.map(function (x) { return x.url; }).join('\n'));
-      flash('已复制 ' + imgs.length + ' 个链接');
-    });
-    acts.appendChild(acopy);
-  }
+  var adel = el('button', 'ch-btn', '选图删除');
+  adel.title = '选中若干张图后一起删掉（本地文件也会删）';
+  adel.addEventListener('click', function () { DELSEL.on = true; syncSel(); });
+  acts.appendChild(adel);
+  var awipe = el('button', 'ch-btn ch-btn-danger', '清空本卡图片');
+  awipe.title = '删掉这张卡的全部内置图片，并把正文 / 开场白 / 世界书里的引用一起清掉';
+  awipe.addEventListener('click', function () { removeCardImages(rec, ch, d, imgs, imgs.map(function (_, i) { return i; })); });
+  acts.appendChild(awipe);
+  var acopy = el('button', 'ch-btn ch-btn-ghost', '复制全部链接');
+  acopy.addEventListener('click', function () {
+    copyText(imgs.map(function (x) { return x.url; }).join('\n'));
+    flash('已复制 ' + imgs.length + ' 个链接');
+  });
+  acts.appendChild(acopy);
   if (rec.url) {
     var asite = el('button', 'ch-btn ch-btn-ghost', '打开原站');
     asite.addEventListener('click', function () {
@@ -7902,14 +8274,96 @@ async function openGalleryDialog(rec) {
   var aclose = el('button', 'ch-btn ch-btn-primary', '关闭');
   aclose.addEventListener('click', function () { mask.remove(); });
   acts.appendChild(aclose);
-  dlg.appendChild(acts);
-
-  mask.appendChild(dlg);
-  mask.addEventListener('click', function (e) { if (e.target === mask) mask.remove(); });
-  document.body.appendChild(mask);
 }
 
-// 大图浮层：左右滑（触屏）或点两侧按钮翻页，点空白处关闭
+// 删本地图片文件（酒馆的 /api/images/delete 只收 user/images 下的相对路径）
+async function deleteLibImage(u) {
+  var s = String(u || '');
+  var m = s.match(/user\/images\/(.+)$/);
+  if (!m) return false;
+  try {
+    var r = await fetch('/api/images/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: 'user/images/' + m[1] })
+    });
+    return !!r.ok;
+  } catch (e) { return false; }
+}
+
+// 把被删掉的图从正文里清掉后留下的空壳（空 <img>、空 ![]()、空 url()）擦干净
+function cleanImgText(s) {
+  return String(s === undefined || s === null ? '' : s)
+    .replace(/<img\b[^>]*\bsrc\s*=\s*(?:""|''|(?=[\s>]))[^>]*>/gi, '')
+    .replace(/!\[[^\]]*\]\(\s*(?:""|'')?\s*\)/g, '')
+    .replace(/url\(\s*(?:""|'')?\s*\)/gi, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n');
+}
+
+// 删除若干张（或全部）内置图片：删文件 → 清正文引用 → 改写卡里的清单 → 落盘
+async function removeCardImages(rec, ch, d, imgs, idxs) {
+  idxs = (idxs || []).map(Number).filter(function (i) { return i >= 0 && i < imgs.length; });
+  if (!idxs.length) { flash('先点选要删的图片', 2400, 'warn'); return; }
+  var all = idxs.length >= imgs.length;
+  var ok = await askConfirm({
+    title: all ? ('清空这张卡的全部图片（' + imgs.length + ' 张）？') : ('删除选中的 ' + idxs.length + ' 张图片？'),
+    detailHtml: '图片会从卡里移除，本地文件也会删掉；正文 / 开场白 / 世界书里引用它们的地方一起清掉。',
+    okText: all ? '全部删除' : '删除',
+    cancelText: '算了'
+  });
+  if (!ok) return;
+  var delIdx = {}, delList = [], keep = [];
+  idxs.forEach(function (i) { delIdx[i] = 1; delList.push(imgs[i]); });
+  imgs.forEach(function (im, i) { if (!delIdx[i]) keep.push(im); });
+  var delN = 0;
+  for (var i = 0; i < delList.length; i++) {
+    if (await deleteLibImage(delList[i].url)) delN++;
+  }
+  var map = Object.create(null);
+  delList.forEach(function (im) { if (im.url) map[im.url] = ''; if (im.src) map[im.src] = ''; });
+  var locN = keep.filter(function (x) { return x.local; }).length;
+  if (d) {
+    ['description', 'first_mes', 'mes_example', 'scenario', 'system_prompt', 'post_history_instructions', 'creator_notes'].forEach(function (k) {
+      if (typeof d[k] === 'string') d[k] = cleanImgText(swapUrls(d[k], map));
+    });
+    d.alternate_greetings = asArray(d.alternate_greetings).map(function (g) { return cleanImgText(swapUrls(g, map)); });
+    if (d.character_book && Array.isArray(d.character_book.entries)) {
+      d.character_book.entries.forEach(function (e) {
+        if (!e || typeof e !== 'object') return;
+        if (typeof e.content === 'string') e.content = cleanImgText(swapUrls(e.content, map));
+        if (typeof e.comment === 'string') e.comment = cleanImgText(swapUrls(e.comment, map));
+      });
+    }
+    var exts = (d.extensions && typeof d.extensions === 'object') ? d.extensions : (d.extensions = {});
+    var meta = { images: keep, imgCount: keep.length, imgLocalized: locN, imgLocalFailed: keep.length - locN, imgDir: imgLibDir() };
+    exts.cardharbor = Object.assign({}, exts.cardharbor || {}, meta);
+    exts.missai = Object.assign({}, exts.missai || {}, meta);
+    var vals = {
+      name: d.name, creator: d.creator, character_version: d.character_version,
+      tags: (d.tags || []).join(', '), creator_notes: d.creator_notes,
+      description: d.description, personality: d.personality, scenario: d.scenario,
+      first_mes: d.first_mes, mes_example: d.mes_example, system_prompt: d.system_prompt,
+      post_history_instructions: d.post_history_instructions,
+      alternate_greetings: asArray(d.alternate_greetings).join('\n'),
+      note: rec.note || '', extensions: d.extensions
+    };
+    try {
+      await saveRecEdit(rec, ch, vals);
+      rec.imgCount = keep.length;
+      rec.imgLocalized = locN;
+      rec.imgLocalFailed = keep.length - locN;
+      putRec(rec);
+      flushDBNow();
+    } catch (e) { warn('删除图片后写回卡失败', e); }
+  }
+  var mask = document.querySelector('.ch-mask');
+  if (mask) mask.remove();
+  flash('已删除 ' + delList.length + ' 张图片' + (delN ? ('（本地文件 ' + delN + ' 个）') : ''), 4200, 'success');
+  try { renderLib(); } catch (e2) { /* ignore */ }
+  try { refreshMini(true); } catch (e3) { /* ignore */ }
+}
+
 function openViewer(mask, list, start) {
   list = (list || []).filter(function (x) { return x && x.url; });
   if (!list.length) return;
@@ -8905,6 +9359,12 @@ if (document.readyState === 'loading') {
 try {
   window.__cardHarborInternals = { buildCardForItem: buildCardForItem, mapMissai: mapMissai, cardImageList: cardImageList, localizeExistingCard: localizeExistingCard, localizeCardImages: localizeCardImages, fetchCharacterFull: fetchCharacterFull, cardDataOf: cardDataOf,
     version: VERSION,
+    popCards: popCards,
+    togglePop: togglePop,
+    renderPop: renderPop,
+    removeCardImages: removeCardImages,
+    deleteLibImage: deleteLibImage,
+    hydrateLibCounts: hydrateLibCounts,
     mapVersion: MAP_VERSION,
     extractImages: extractImages,
     countInlineImages: countInlineImages,

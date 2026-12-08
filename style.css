@@ -1234,3 +1234,428 @@ select#ch-rec-sort {
     padding-left: 44px;
   }
 }
+
+/* ===================== 1.7.3 紧凑布局 + 更大列表区 ===================== */
+/* 目标：顶部控件压到三行以内，列表至少占面板高度的 2/3；抽屉在电脑上更宽。 */
+.ch-drawer {
+  width: min(600px, 100vw);
+}
+
+.ch-head {
+  padding: 8px 12px;
+  padding-top: calc(8px + env(safe-area-inset-top, 0px));
+}
+
+.ch-title {
+  font-size: 15px;
+}
+
+.ch-tabs {
+  padding: 2px 8px 0;
+  gap: 2px;
+}
+
+.ch-tab {
+  min-height: 34px;
+  padding: 4px 2px;
+  font-size: 13px;
+}
+
+.ch-body {
+  padding: 6px 10px 10px;
+}
+
+.ch-row {
+  gap: 6px;
+}
+
+.ch-row-tight select,
+.ch-row-tight input {
+  min-height: 32px;
+  padding: 5px 8px;
+  font-size: 12.5px;
+}
+
+.ch-row-tight .ch-btn {
+  min-height: 32px;
+}
+
+.ch-row select,
+.ch-row input {
+  font-size: 13px;
+}
+
+.ch-row + .ch-row {
+  margin-top: 6px;
+}
+
+.ch-btn {
+  min-height: 34px;
+  padding: 6px 12px;
+  font-size: 13px;
+}
+
+.ch-btn-mini {
+  min-height: 28px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+.ch-status {
+  min-height: 15px;
+  margin: 4px 2px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+/* 列表至少占 2/3 高度：控件区已经压扁，这里再用 min-height 兜住比例 */
+#ch-scroll-browse,
+#ch-scroll-recs {
+  min-height: 66%;
+}
+
+.ch-card {
+  padding: 8px;
+  gap: 9px;
+}
+
+.ch-cover {
+  width: 64px;
+  height: 64px;
+}
+
+.ch-card-title {
+  font-size: 14.5px;
+}
+
+/* 左侧快速滑动条：看得见的条只有 4px（原来的三分之一），
+   但整条判定区保留 20px，手指不用瞄准也能按上。 */
+.ch-rail {
+  width: 20px;
+}
+
+.ch-rail-bar {
+  width: 20px;
+  border-radius: 8px;
+  background: transparent;
+}
+
+.ch-rail-bar::after {
+  left: 3px;
+  width: 3px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, .12);
+}
+
+.ch-rail-thumb {
+  left: 1px;
+  width: 4px;
+  min-height: 24px;
+  border-radius: 3px;
+  border: 0;
+}
+
+#ch-scroll-browse,
+#ch-scroll-recs {
+  padding-left: 22px;
+}
+
+@media (max-width: 480px) {
+  .ch-rail,
+  .ch-rail-bar {
+    width: 20px;
+  }
+
+  #ch-scroll-browse,
+  #ch-scroll-recs {
+    padding-left: 24px;
+  }
+}
+
+/* ===== 1.7.4 手机端布局再压缩：三行控件压成两行，列表尽量多占屏 ===== */
+@media (max-width: 640px) {
+  .ch-head {
+    padding: 7px 10px 6px;
+  }
+
+  .ch-title {
+    font-size: 16px;
+  }
+
+  .ch-ver {
+    font-size: 11px;
+  }
+
+  .ch-tabs {
+    padding: 1px 8px 0;
+    gap: 1px;
+  }
+
+  .ch-tab {
+    min-height: 35px;
+    font-size: 13px;
+  }
+
+  .ch-body {
+    padding: 5px 8px 8px;
+    gap: 3px;
+  }
+
+  /* 浏览页第一行：来源 / 分类 / 每页 三个下拉并排，不再换行 */
+  #ch-pane-browse .ch-row {
+    flex-wrap: nowrap;
+    gap: 6px;
+    margin-top: 4px;
+  }
+
+  #ch-pane-browse .ch-row select,
+  #ch-pane-browse .ch-row input {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+    min-height: 33px;
+    padding: 4px 6px;
+    font-size: 12.5px;
+    text-overflow: ellipsis;
+  }
+
+  #ch-pane-browse .ch-row .ch-btn,
+  #ch-pane-browse .ch-row .ch-btn-mini {
+    flex: 0 0 auto;
+    min-height: 33px;
+    padding: 4px 12px;
+    font-size: 13px;
+  }
+
+  .ch-status {
+    margin: 3px 2px;
+    font-size: 11.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ch-card {
+    padding: 7px;
+    gap: 8px;
+  }
+
+  .ch-card-title {
+    font-size: 14px;
+  }
+
+  .ch-cover {
+    width: 58px;
+    height: 58px;
+  }
+
+  #ch-scroll-browse,
+  #ch-scroll-recs {
+    min-height: 70%;
+  }
+}
+
+@media (max-width: 380px) {
+  #ch-pane-browse .ch-row select,
+  #ch-pane-browse .ch-row input {
+    font-size: 11.5px;
+    padding: 4px 4px;
+  }
+}
+
+/* 1.7.4 手机端记录卡：头像+标题一行，操作按钮整体换到下一行，
+   避免按钮横排把标题挤成「淫..」这种两个字。 */
+@media (max-width: 640px) {
+  .ch-card-rec {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    row-gap: 6px;
+  }
+
+  .ch-card-rec .ch-thumb {
+    width: 44px;
+    height: 44px;
+  }
+
+  .ch-card-rec .ch-card-main {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .ch-card-rec .ch-rec-acts {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 5px;
+  }
+
+  .ch-card-rec .ch-rec-acts .ch-btn-mini {
+    flex: 0 0 auto;
+  }
+}
+
+/* ======================= 1.7.6 ======================= */
+/* 左上角魔法棒（替代悬浮球）：小、半透明、贴左下，不压住输入框 */
+#ch-wand {
+  position: fixed;
+  left: 6px;
+  bottom: calc(112px + env(safe-area-inset-bottom, 0px));
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, .22);
+  background: rgba(36, 48, 78, .62);
+  color: rgba(255, 255, 255, .9);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 3000;
+  opacity: .55;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  transition: opacity .16s ease, transform .12s ease;
+}
+
+#ch-wand svg { width: 18px; height: 18px; display: block; }
+#ch-wand:hover, #ch-wand:focus-visible { opacity: .95; background: rgba(48, 66, 110, .86); }
+#ch-wand:active { transform: scale(.92); }
+
+/* 图库小窗（替代悬浮球）：横向一溜缩略，拖动标题条可挪位置 */
+.ch-mini {
+  position: fixed;
+  left: 8px;
+  bottom: calc(150px + env(safe-area-inset-bottom, 0px));
+  width: min(74vw, 246px);
+  border-radius: 12px;
+  background: rgba(20, 23, 30, .82);
+  border: 1px solid rgba(255, 255, 255, .14);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, .42);
+  z-index: 3100;
+  overflow: hidden;
+  backdrop-filter: blur(6px);
+}
+
+.ch-mini-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 4px 3px 8px;
+  cursor: grab;
+  touch-action: none;
+  background: rgba(255, 255, 255, .05);
+}
+
+.ch-mini-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 10.5px;
+  color: rgba(255, 255, 255, .78);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ch-mini-btn {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(255, 255, 255, .7);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+.ch-mini-btn:hover { background: rgba(255, 255, 255, .12); color: #fff; }
+
+.ch-mini-body { padding: 4px; }
+
+.ch-mini-strip {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 2px;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+
+.ch-mini-thumb {
+  flex: none;
+  width: 54px;
+  height: 54px;
+  border-radius: 7px;
+  overflow: hidden;
+  background: #0d0f13;
+  cursor: pointer;
+}
+
+.ch-mini-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* 动图角标 */
+.ch-gal-anim {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 1px 5px;
+  border-radius: 6px;
+  font-size: 10px;
+  line-height: 1.35;
+  color: #fff;
+  background: rgba(214, 66, 138, .86);
+  pointer-events: none;
+}
+
+/* 大图翻页按钮 + 计数 */
+.ch-gal-big-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 40px;
+  height: 64px;
+  border: none;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, .12);
+  color: #fff;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+  z-index: 2;
+}
+.ch-gal-big-nav:disabled { opacity: .2; cursor: default; }
+.ch-gal-big-prev { left: 6px; }
+.ch-gal-big-next { right: 6px; }
+
+.ch-gal-big-count {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, .8);
+  background: rgba(0, 0, 0, .35);
+  padding: 2px 9px;
+  border-radius: 8px;
+}
+
+.ch-gal-big img {
+  touch-action: pan-y;
+  transition: transform .08s linear;
+}
+
+@media (max-width: 480px) {
+  #ch-wand { bottom: calc(96px + env(safe-area-inset-bottom, 0px)); }
+  .ch-mini { width: min(78vw, 232px); }
+}
+
+#ch-wand[hidden] { display: none !important; }
+.ch-mini[hidden] { display: none !important; }

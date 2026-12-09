@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.7.7';
+var VERSION = '1.7.8';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次改了正文图片的处理（抽出地址、留 Markdown、写进 gallery），
 // 所以 1.6.3 只让蜜丝来源的卡按新规则重写一遍。
@@ -26,7 +26,7 @@ var MAP_VERSION = {
   missai: '1.6.4',
   soulai: '1.5.0',
   chub: '1.5.0',
-  meimo: '1.7.0',
+  meimo: '1.7.8',
   file: '1.7.3'
 };
 var DB_KEY = 'card-harbor.db.v1';
@@ -2128,7 +2128,17 @@ function frontendFence(html) {
 
 function shouldFencePanel(panelHtml) {
   if (!panelHtml) return false;
-  return panelHtml.toLowerCase().indexOf('<script') >= 0;
+  var s = String(panelHtml);
+  var low = s.toLowerCase();
+  // 带脚本的面板不包围栏就是"能看不能点"
+  if (low.indexOf('<script') >= 0) return true;
+  // 文档壳：酒馆助手按这个判定前端卡
+  if (/<!doctype|<html\b|<head\b|<body\b/i.test(s)) return true;
+  // 只有 <style> 没有 <script> 的面板同样要围栏：
+  // 裸着塞进气泡会把 <style> 直接漏到聊天界面上，CSS 还可能把整页布局顶坏
+  if (/<style[^>]*>/i.test(s) && /<(?:div|section|main|article|header|footer|nav|aside|span|p|ul|ol|li|table|button|input|select|textarea|label)\b/i.test(s)) return true;
+  if (/<link[^>]+rel\s*=\s*["']stylesheet/i.test(s)) return true;
+  return false;
 }
 
 // 酒馆端最小修复：去控制/零宽字符；vh 系列换算成 px（iframe 里会滚雪球）。
@@ -2657,13 +2667,18 @@ function mapMeimo(ch) {
   var id = String(ch.id || '');
   var name = String(ch.name || ch.nameEn || '').trim() || '未命名';
   var descZh = meimo.absText(String(ch.roleDesc || '').trim());
+  var publicDesc = meimo.absText(String(ch.publicDesc || '').trim());
   var descEn = meimo.absText(String(ch.descEn || '').trim());
-  var prologue = String(ch.prologue || '').trim();
+  // prologue 是 0–5 条"作者提示/玩法说明"，不是开场白，不能当 alternate_greetings
+  var prologueList = asArray(ch.prologue).map(function (x) { return String(x === null || x === undefined ? '' : x).trim(); }).filter(Boolean);
   var rawFirst = meimo.absText(String(ch.beginning || '').trim());
   var rawFirstZh = meimo.absText(String(ch.beginningZh || '').trim());
+  // example / exampleZh 是两份独立文本，不是"有英文就用英文"的兜底关系
   var rawExample = meimo.absText(String(ch.example || '').trim());
-  if (!rawExample) rawExample = meimo.absText(String(ch.exampleZh || '').trim());
+  var rawExampleZh = meimo.absText(String(ch.exampleZh || '').trim());
   var rawPersona = String(ch.personality || ch.personalityZh || '').trim();
+  var statusbar = String(ch.statusbar || '').trim();
+  var personalityWordCount = Number(ch.personalityWordCount) || 0;
 
   var creator = String(ch.authorName || '').trim();
   var cats = asArray(ch.categoryIds).map(function (cid) { return meimo.catName(cid); }).filter(Boolean);
@@ -2686,17 +2701,23 @@ function mapMeimo(ch) {
   );
   var inlineImgs = countInlineImages(rawFirst) + countInlineImages(rawFirstZh) + countInlineImages(descZh);
 
-  // 开场白：优先原文，其次中文版，最后退回简介
-  var first = rawFirst || rawFirstZh || descZh || descEn;
+  // 开场白只放 beginning / beginningZh。简介不是开场白，不能用 descZh 顶替。
+  var first = rawFirst || rawFirstZh;
+  // 中文版是同一段开场白的翻译，不是"备用开场白"；放 alternate 会让滑动出现重复剧情
   var alternate = [];
-  if (rawFirstZh && rawFirstZh !== first && rawFirstZh !== rawLastTrimmed(rawFirst)) alternate.push(rawFirstZh);
-  var firstSource = rawFirst ? 'beginning' : (rawFirstZh ? 'beginningZh' : 'roleDesc');
+  var firstSource = rawFirst ? 'beginning' : (rawFirstZh ? 'beginningZh' : 'none');
 
-  // 简介：中文简介为主，英文简介附在后面（同一张卡两种语言都能被搜到）
-  var description = descZh;
+  // 简介：roleDesc 为主；descEn 附后；两者都空时才用 publicDesc 兜底
+  var description = descZh || publicDesc || '';
   if (descEn && descEn !== descZh) description = description ? (description + '\n\n' + descEn) : descEn;
 
-  var mesExample = rawExample;
+  // 两份示例都保留：英文在前、中文在后；只有一份时用它自己
+  var mesExample = '';
+  if (rawExample && rawExampleZh && rawExample !== rawExampleZh) {
+    mesExample = '【原文示例】\n' + rawExample + '\n\n【中文示例】\n' + rawExampleZh;
+  } else {
+    mesExample = rawExample || rawExampleZh;
+  }
   if (mesExample.indexOf('<') >= 0) mesExample = htmlToText(mesExample, true);
 
   var stats = [];
@@ -2707,13 +2728,28 @@ function mapMeimo(ch) {
   if (ch.likeCount) stats.push('喜欢 ' + meimo.numText(ch.likeCount));
 
   var notes = [];
-  if (prologue) notes.push(prologue);
   notes.push('作者：' + (creator || '未知'));
+  if (publicDesc && publicDesc !== descZh && description.indexOf(publicDesc) < 0) notes.push('公开简介：' + publicDesc);
+  if (prologueList.length) {
+    // 一条一行，别用 String(array) 拼成逗号串（那是典型的"内容位置错误"
+    notes.push('【作者提示】\n' + prologueList.map(function (x) { return '- ' + x; }).join('\n'));
+  }
   if (cats.length) notes.push('分类：' + cats.join('、'));
   if (stats.length) notes.push(stats.join(' · '));
   if (String(ch.firstPublicTime || '').trim()) notes.push('首次公开：' + String(ch.firstPublicTime));
-  if (String(rawFirst || '').length >= 3990) {
-    notes.push('注：该站接口把开场白截断在 4000 字，原文可能更长。');
+  if (statusbar) {
+    notes.push('【状态栏标签】' + statusbar + '\n（这里只有标签名；真正的状态栏模板在作者的世界书条目里，公开接口不返回）');
+  }
+  if (rawPersona) {
+    // 人格正常拿到时什么也不写
+  } else if (personalityWordCount > 0) {
+    notes.push('注：原站人格设定约 ' + personalityWordCount + ' 字，但公开接口返回 personality=null（未公开），导入卡里人格为空。');
+  }
+  if (!first) {
+    notes.push('注：该卡在原站没有公开开场白（beginning / beginningZh 都为空），first_mes 留空，没有拿简介顶替。');
+  }
+  if (String(rawFirst || '').length >= 3990 || String(rawFirstZh || '').length >= 3990) {
+    notes.push('注：该站接口把开场白截断在 4000 字（beginning 和 beginningZh 都截），原文可能更长。');
   }
   notes.push('来源：妹魔都（' + host + '）　' + meimoCardUrl(id));
 
@@ -2731,14 +2767,16 @@ function mapMeimo(ch) {
       cover: cover,
       host: host,
       firstMesSource: firstSource,
-      descriptionIsHtml: isHtmlDocument(descZh),
+      descriptionIsHtml: isHtmlDocument(description),
       formatVersion: 8,
       convertedAt: localStamp(),
-      converter: 'card-harbor',
-      // 原始统计/时间戳原样留在卡里，以后想核对/做更新检测不用再回站
-      meimo: {
+      converter: 'card-harbor'
+    },
+    // 原始统计/时间戳原样留在卡里，以后想核对/做更新检测不用再回站
+    meimo: {
         id: id,
         nameEn: String(ch.nameEn || ''),
+        originalAuthor: String(ch.originalAuthor || ''),
         authorID: ch.userId === undefined ? null : ch.userId,
         categoryIds: asArray(ch.categoryIds),
         categoryNames: cats,
@@ -2750,6 +2788,19 @@ function mapMeimo(ch) {
         commentNum: ch.commentNum === undefined ? null : ch.commentNum,
         likeCount: ch.likeCount === undefined ? null : ch.likeCount,
         viewStatus: ch.viewStatus,
+        // 以下字段原先完全丢掉：状态栏标签、公开简介、上下文预算、楼层深度
+        statusbar: statusbar,
+        publicDesc: publicDesc,
+        pageDepth: ch.pageDepth === undefined ? null : ch.pageDepth,
+        fixedTransferWordCount: ch.fixedTransferWordCount === undefined ? null : ch.fixedTransferWordCount,
+        extraFlag: ch.extraFlag === undefined ? null : ch.extraFlag,
+        customUsFlag: ch.customUsFlag === undefined ? null : ch.customUsFlag,
+        personalityWordCount: personalityWordCount || null,
+        prologue: prologueList,
+        beginningTruncated: (String(rawFirst || '').length >= 3990 || String(rawFirstZh || '').length >= 3990),
+        // beginningZh 常是给 AI 看的另一版（带 <jh-load>/隐藏设定），
+        // 不能丢，也不能塞进 alternate_greetings 让用户滑到；原样存进扩展字段
+        beginningZh: rawFirstZh,
         originType: ch.originType,
         version: ch.version,
         chatVersion: ch.chatVersion,
@@ -2760,7 +2811,6 @@ function mapMeimo(ch) {
         backgroundUrl: bg,
         badges: asArray(ch.equippedBadges).map(function (b) { return String((b && b.badgeName) || ''); }).filter(Boolean)
       }
-    }
   };
 
   var card = {
@@ -2802,10 +2852,12 @@ function mapMeimo(ch) {
       level: 'public',
       firstMesSource: firstSource,
       hasBook: false,
+      bookKnown: false,   // 世界书元数据要登录才拿得到，匿名抓取时未知
       imgCount: imgs.length,
       avatarUrl: avatarAbs,
       referer: meimo.base() + '/',
-      note: ''
+      note: (!first ? '原站没有公开开场白，first_mes 留空'
+        : ((String(rawFirst || '').length >= 3990 || String(rawFirstZh || '').length >= 3990) ? '开场白被服务端截断在 4000 字' : ''))
     }
   };
 }
@@ -3147,7 +3199,7 @@ function applyPanelFence(card, meta) {
   function fenceText(t) {
     if (typeof t !== 'string' || !t.trim()) return t;
     if (!shouldFencePanel(t)) return t;
-    if (t.indexOf('```html') === 0) return t;
+    if (/^\s*```html/i.test(t)) return t;
     return frontendFence(t);
   }
   card.data.first_mes = fenceText(card.data.first_mes);
@@ -3161,6 +3213,7 @@ function applyPanelFence(card, meta) {
       });
     }
     card.data.extensions.missai.panelFenced = any;
+    if (card.data.extensions.meimo) card.data.extensions.meimo.panelFenced = any;
   }
   return card;
 }
@@ -6236,12 +6289,6 @@ async function refreshMini(force) {
   if (box) box.hidden = true;
   var fab = ensureSphere();
   if (fab) fab.hidden = !!(cfg && cfg.showMini === false);
-  var badge = document.getElementById('ch-sphere-n');
-  if (badge) {
-    var n = popCards().length;
-    badge.textContent = n ? String(n) : '';
-    badge.hidden = !n;
-  }
   if (force && SPHERE.open) { try { renderPop(); } catch (e) { /* ignore */ } }
   return;
 }
@@ -6290,12 +6337,10 @@ function ensureSphere() {
   if (fab) return fab;
   fab = el('div', 'ch-sphere');
   fab.id = 'ch-sphere';
-  fab.title = '图库：点开看看哪些卡带内置图';
-  var ic = el('span', 'ch-sphere-ic', '🖼');
+  fab.title = '图库';
+  // 图标用文字，不用图片 / emoji，缩小后也不糊
+  var ic = el('span', 'ch-sphere-ic', '图');
   fab.appendChild(ic);
-  var n = el('span', 'ch-sphere-n');
-  n.id = 'ch-sphere-n';
-  fab.appendChild(n);
   document.body.appendChild(fab);
   return fab;
 }
@@ -6330,6 +6375,7 @@ function bindSphere() {
     if (d.moved) {
       var r = fab.getBoundingClientRect();
       try { window.localStorage.setItem(SPHERE_POS_KEY, JSON.stringify({ x: Math.round(r.left), y: Math.round(r.top) })); } catch (e) { /* ignore */ }
+      if (SPHERE.open) { try { placePop(); } catch (e2) { /* ignore */ } }
       return;
     }
     togglePop();
@@ -6366,7 +6412,69 @@ function ensurePop() {
     SPHERE.level = 'cards';
     renderPop();
   });
+  // 点空白处（面板外、球外）也关浮窗
+  if (!document.__chPopOutside) {
+    document.__chPopOutside = true;
+    document.addEventListener('pointerdown', function (ev) {
+      if (!SPHERE.open) return;
+      var p = document.getElementById('ch-pop');
+      var f = document.getElementById('ch-sphere');
+      if (!p || p.hidden) return;
+      if (p.contains(ev.target) || (f && f.contains(ev.target))) return;
+      togglePop(false);
+    }, true);
+    window.addEventListener('resize', function () { try { placePop(); } catch (e) { /* ignore */ } });
+  }
   return pop;
+}
+
+// 浮窗自己找位置：贴着悬浮球放，优先在球上方，放不下就放下方；
+// 横向按球在屏幕左边还是右边对齐，最后夹进屏幕边界，且绝不压住球。
+function placePop() {
+  var pop = document.getElementById('ch-pop');
+  var fab = document.getElementById('ch-sphere');
+  if (!pop || pop.hidden) return;
+  var M = 8;          // 屏幕边距
+  var GAP = 10;       // 和球的间距
+  var vw = window.innerWidth, vh = window.innerHeight;
+  var W = Math.round(Math.min(vw * 0.88, 352));
+  var Hmax = Math.round(Math.min(vh * 0.62, 420));
+  pop.style.width = W + 'px';
+  // 内容少就把浮窗压扁，别留一大块空白；多了再撑到上限
+  var bodyEl = pop.querySelector('.ch-pop-body');
+  var headEl = pop.querySelector('.ch-pop-head');
+  var gridEl = pop.querySelector('.ch-pop-grid');
+  var innerH = gridEl ? gridEl.offsetHeight : (bodyEl ? bodyEl.scrollHeight : 260);
+  var nat = innerH + (headEl ? headEl.offsetHeight : 38) + 22;
+  var H = Math.max(96, Math.min(Hmax, Math.round(nat)));
+  var fw = fab ? (fab.offsetWidth || 40) : 40;
+  var fh = fab ? (fab.offsetHeight || 40) : 40;
+  var fr = fab ? fab.getBoundingClientRect() : { left: M, right: M + fw, top: vh - 140, bottom: vh - 100 };
+  pop.style.width = W + 'px';
+  pop.style.height = H + 'px';
+
+  var x;
+  if (fr.left + fw / 2 <= vw / 2) x = fr.left;            // 球在左半边 → 左对齐
+  else x = fr.right - W;                                   // 球在右半边 → 右对齐
+  x = Math.max(M, Math.min(x, vw - W - M));
+
+  var yUp = fr.top - H - GAP;                              // 球上方
+  var yDown = fr.bottom + GAP;                             // 球下方
+  var y;
+  if (yUp >= M) y = yUp;
+  else if (yDown + H <= vh - M) y = yDown;
+  else y = Math.max(M, Math.min(yUp, vh - H - M));
+  y = Math.max(M, Math.min(y, vh - H - M));
+
+  // 兜一层：万一仍然压到球（比如上下都放不下），往远离球的一侧再挤一下
+  var overlapY = !(y + H <= fr.top - 2 || y >= fr.bottom + 2);
+  var overlapX = !(x + W <= fr.left - 2 || x >= fr.right + 2);
+  if (overlapX && overlapY) {
+    if (fr.left > vw / 2) x = Math.max(M, fr.left - W - GAP);
+    else x = Math.min(vw - W - M, fr.right + GAP);
+  }
+  pop.style.left = Math.round(x) + 'px';
+  pop.style.top = Math.round(y) + 'px';
 }
 
 function togglePop(force) {
@@ -6378,6 +6486,8 @@ function togglePop(force) {
     if (UI.open) toggleDrawer(false);
     SPHERE.level = 'cards';
     renderPop();
+    placePop();
+    setTimeout(placePop, 80);   // 内容铺完再校一次尺寸
   }
 }
 
@@ -6474,6 +6584,8 @@ function renderPop() {
   if (!body) return;
   if (SPHERE.level === 'imgs') renderPopImgs(body);
   else renderPopCards(body);
+  try { placePop(); } catch (e) { /* ignore */ }
+  setTimeout(function () { try { placePop(); } catch (e2) { /* ignore */ } }, 320);
 }
 
 function buildUI() {
@@ -7678,9 +7790,6 @@ function renderLibStatus() {
   status.textContent = '共 ' + known + ' 张卡带内置图'
     + (pend ? (' · 正在检测 ' + pend + ' 张…') : '')
     + ' · 目录 ' + imgLibDir() + '/';
-  // 悬浮球上的数字跟着列表走
-  var badge = document.getElementById('ch-sphere-n');
-  if (badge) { badge.textContent = known ? String(known) : ''; badge.hidden = !known; }
 }
 
 function libRow(rec, mode) {

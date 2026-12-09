@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.7.8';
+var VERSION = '1.7.9';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次改了正文图片的处理（抽出地址、留 Markdown、写进 gallery），
 // 所以 1.6.3 只让蜜丝来源的卡按新规则重写一遍。
@@ -6299,7 +6299,7 @@ function openMiniViewer(imgs, idx) {
     return { url: im.url, alt: im.alt || '', src: im.src || '', local: !!im.local };
   });
   var mask = document.createElement('div');
-  mask.className = 'ch-mask';
+  mask.className = 'ch-mask ch-viewer-mask';
   mask.addEventListener('click', function (e) { if (e.target === mask) mask.remove(); });
   document.body.appendChild(mask);
   openViewer(mask, list, idx);
@@ -6417,20 +6417,24 @@ function ensurePop() {
     document.__chPopOutside = true;
     document.addEventListener('pointerdown', function (ev) {
       if (!SPHERE.open) return;
+      // 最外层大图查看器打开时，点空白只关查看器（回到图片网格这一级），
+      // 不能把整个悬浮窗一起收掉。
+      if (ev.target && ev.target.closest && ev.target.closest('.ch-viewer-mask')) return;
       var p = document.getElementById('ch-pop');
       var f = document.getElementById('ch-sphere');
       if (!p || p.hidden) return;
       if (p.contains(ev.target) || (f && f.contains(ev.target))) return;
       togglePop(false);
     }, true);
-    window.addEventListener('resize', function () { try { placePop(); } catch (e) { /* ignore */ } });
+    window.addEventListener('resize', function () { try { placePop(SPHERE.level === 'imgs'); } catch (e) { /* ignore */ } });
   }
   return pop;
 }
 
-// 浮窗自己找位置：贴着悬浮球放，优先在球上方，放不下就放下方；
-// 横向按球在屏幕左边还是右边对齐，最后夹进屏幕边界，且绝不压住球。
-function placePop() {
+// 浮窗自己找位置：贴着悬浮球放。
+// 球在屏幕上半边 → 浮窗在球下方；球在下半边 → 浮窗在球上方。
+// 第一层卡片、第二层图片都走同一套判断，避免第二层变高后跑到球上面/屏幕外。
+function placePop(keepHeight) {
   var pop = document.getElementById('ch-pop');
   var fab = document.getElementById('ch-sphere');
   if (!pop || pop.hidden) return;
@@ -6440,16 +6444,26 @@ function placePop() {
   var W = Math.round(Math.min(vw * 0.88, 352));
   var Hmax = Math.round(Math.min(vh * 0.62, 420));
   pop.style.width = W + 'px';
+
   // 内容少就把浮窗压扁，别留一大块空白；多了再撑到上限
   var bodyEl = pop.querySelector('.ch-pop-body');
   var headEl = pop.querySelector('.ch-pop-head');
   var gridEl = pop.querySelector('.ch-pop-grid');
   var innerH = gridEl ? gridEl.offsetHeight : (bodyEl ? bodyEl.scrollHeight : 260);
   var nat = innerH + (headEl ? headEl.offsetHeight : 38) + 22;
-  var H = Math.max(96, Math.min(Hmax, Math.round(nat)));
+
   var fw = fab ? (fab.offsetWidth || 40) : 40;
   var fh = fab ? (fab.offsetHeight || 40) : 40;
   var fr = fab ? fab.getBoundingClientRect() : { left: M, right: M + fw, top: vh - 140, bottom: vh - 100 };
+  var centerY = (fr.top + fr.bottom) / 2;
+  var down = centerY <= vh / 2;                 // 球在上半屏 → 浮窗向下展开
+  var space = down ? (vh - fr.bottom - GAP - M) : (fr.top - GAP - M);
+
+  // 高度先受「球这一侧剩余空间」限制，保证浮窗始终在球的同一边
+  var prevH = parseFloat(pop.style.height) || 0;
+  var H = Math.min(Hmax, Math.max(96, Math.round(nat)));
+  if (keepHeight && prevH >= 96) H = Math.min(Hmax, prevH);   // 第二层加载中先保持原高度，别塌成一小条
+  if (space < H) H = Math.max(64, Math.floor(space));
   pop.style.width = W + 'px';
   pop.style.height = H + 'px';
 
@@ -6458,15 +6472,10 @@ function placePop() {
   else x = fr.right - W;                                   // 球在右半边 → 右对齐
   x = Math.max(M, Math.min(x, vw - W - M));
 
-  var yUp = fr.top - H - GAP;                              // 球上方
-  var yDown = fr.bottom + GAP;                             // 球下方
-  var y;
-  if (yUp >= M) y = yUp;
-  else if (yDown + H <= vh - M) y = yDown;
-  else y = Math.max(M, Math.min(yUp, vh - H - M));
+  var y = down ? (fr.bottom + GAP) : (fr.top - H - GAP);
   y = Math.max(M, Math.min(y, vh - H - M));
 
-  // 兜一层：万一仍然压到球（比如上下都放不下），往远离球的一侧再挤一下
+  // 兜一层：万一仍然压到球（上下空间都极窄），往远离球的一侧再挤一下
   var overlapY = !(y + H <= fr.top - 2 || y >= fr.bottom + 2);
   var overlapX = !(x + W <= fr.left - 2 || x >= fr.right + 2);
   if (overlapX && overlapY) {
@@ -6558,6 +6567,7 @@ async function renderPopImgs(body) {
   if (tip.parentNode) tip.remove();
   if (!imgs.length) {
     body.appendChild(el('div', 'ch-pop-tip', '这张卡里没有找到内置图片（只有头像）。'));
+    try { placePop(); } catch (e) { /* ignore */ }
     return;
   }
   if (title) title.textContent = '《' + clip(String(rec.name || ''), 10) + '》 ' + imgs.length + ' 张';
@@ -6577,6 +6587,10 @@ async function renderPopImgs(body) {
     grid.appendChild(cell);
   });
   body.appendChild(grid);
+  // 图片清单是异步读出来的：网格铺好后必须重算一次高度/位置，
+  // 否则第二层会停在「正在读图片清单…」时那个很矮的位置。
+  try { placePop(); } catch (e) { /* ignore */ }
+  setTimeout(function () { try { placePop(); } catch (e2) { /* ignore */ } }, 80);
 }
 
 function renderPop() {
@@ -6584,8 +6598,9 @@ function renderPop() {
   if (!body) return;
   if (SPHERE.level === 'imgs') renderPopImgs(body);
   else renderPopCards(body);
-  try { placePop(); } catch (e) { /* ignore */ }
-  setTimeout(function () { try { placePop(); } catch (e2) { /* ignore */ } }, 320);
+  var keep = SPHERE.level === 'imgs';
+  try { placePop(keep); } catch (e) { /* ignore */ }
+  setTimeout(function () { try { placePop(keep); } catch (e2) { /* ignore */ } }, 320);
 }
 
 function buildUI() {
@@ -8512,6 +8527,16 @@ function openViewer(mask, list, start) {
     render();
   }
 
+  // 关大图：从悬浮窗进来时连遮罩一起收掉，回到第二层图片网格；
+  // 从图库页进来时只收大图，保留图库弹层。
+  function closeBig() {
+    try { document.removeEventListener('keydown', onKey); } catch (e) { /* ignore */ }
+    big.remove();
+    if (mask.classList && mask.classList.contains('ch-viewer-mask')) {
+      try { mask.remove(); } catch (e) { /* ignore */ }
+    }
+  }
+
   var sx = 0, sy = 0, moved = false, down = false;
   big.addEventListener('pointerdown', function (e) {
     if (e.target === prev || e.target === next) return;
@@ -8531,7 +8556,7 @@ function openViewer(mask, list, start) {
     var dx = (e && e.clientX !== undefined) ? (e.clientX - sx) : 0;
     img.style.transform = '';
     if (Math.abs(dx) > 60) { go(dx < 0 ? 1 : -1); return; }
-    if (!moved) big.remove();   // 没滑也没翻 → 当点击关闭
+    if (!moved) closeBig();   // 没滑也没翻 → 点空白只回上一级
   }
   big.addEventListener('pointerup', end);
   big.addEventListener('pointercancel', function () {
@@ -8543,7 +8568,7 @@ function openViewer(mask, list, start) {
     if (!mask.contains(big)) { document.removeEventListener('keydown', onKey); return; }
     if (e.key === 'ArrowLeft') go(-1);
     else if (e.key === 'ArrowRight') go(1);
-    else if (e.key === 'Escape') { document.removeEventListener('keydown', onKey); big.remove(); }
+    else if (e.key === 'Escape') { closeBig(); }
   }
   document.addEventListener('keydown', onKey);
 

@@ -6,8 +6,9 @@
   "js": "index.js",
   "css": "style.css",
   "author": "ported from py-work/miss + py-work/soulai; Chub.ai gateway adapter; Meimodu H5 adapter",
-  "version": "1.7.9",
-  "homePage": "",
+  "version": "1.8.2",
+  "homePage": "https://github.com/SCNIE/card-harbor",
   "auto_update": false,
   "minimum_client_version": "1.12.0"
 }
+

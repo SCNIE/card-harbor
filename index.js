@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.7.9';
+var VERSION = '1.8.2';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次改了正文图片的处理（抽出地址、留 Markdown、写进 gallery），
 // 所以 1.6.3 只让蜜丝来源的卡按新规则重写一遍。
@@ -6288,7 +6288,7 @@ async function refreshMini(force) {
   var box = $('ch-mini');
   if (box) box.hidden = true;
   var fab = ensureSphere();
-  if (fab) fab.hidden = !!(cfg && cfg.showMini === false);
+  if (fab) syncSphereVisibility();
   if (force && SPHERE.open) { try { renderPop(); } catch (e) { /* ignore */ } }
   return;
 }
@@ -6323,8 +6323,8 @@ function spherePos() {
 function applySpherePos(pos) {
   var fab = document.getElementById('ch-sphere');
   if (!fab || !pos) return;
-  var w = fab.offsetWidth || 54;
-  var h = fab.offsetHeight || 54;
+  var w = fab.offsetWidth || 20;
+  var h = fab.offsetHeight || 20;
   var x = clamp(pos.x, 2, Math.max(2, window.innerWidth - w - 2));
   var y = clamp(pos.y, 2, Math.max(2, window.innerHeight - h - 2));
   fab.style.left = x + 'px';
@@ -6345,6 +6345,65 @@ function ensureSphere() {
   return fab;
 }
 
+// 悬浮球只在聊天界面显示：设置抽屉、角色/扩展面板打开时隐藏，
+// 避免它盖在设置界面上，也避免点球时被酒馆当成“点了聊天区外部”而关掉设置。
+function sphereVisible(el) {
+  if (!el || el.hidden) return false;
+  try {
+    var cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+  } catch (e) { /* ignore */ }
+  var r = el.getBoundingClientRect();
+  return r.width > 2 && r.height > 2
+    && r.right > 0 && r.left < window.innerWidth
+    && r.bottom > 0 && r.top < window.innerHeight;
+}
+function drawerOpen() {
+  var nodes = document.querySelectorAll('.drawer-content, #right-nav-panel, #left-nav-panel');
+  for (var i = 0; i < nodes.length; i++) {
+    var el = nodes[i];
+    var isOpen = el.classList && (el.classList.contains('openDrawer') || el.classList.contains('open'));
+    if (isOpen) return true;
+  }
+  return false;
+}
+function onlyChatSurface() {
+  var chat = document.getElementById('chat');
+  var sheld = document.getElementById('sheld');
+  if (!sphereVisible(chat)) return false;
+  if (sheld && !sphereVisible(sheld)) return false;
+  return !drawerOpen();
+}
+var CHAT_ONLY_TIMER = null;
+var CHAT_ONLY_INTERVAL = null;
+function syncSphereVisibility() {
+  var fab = document.getElementById('ch-sphere');
+  if (!fab) return;
+  var allowed = !(cfg && cfg.showMini === false) && onlyChatSurface();
+  if (!allowed) {
+    if (SPHERE.open) { try { togglePop(false); } catch (e) { /* ignore */ } }
+    fab.hidden = true;
+    return;
+  }
+  fab.hidden = false;
+}
+function scheduleSphereVisibility() {
+  if (CHAT_ONLY_TIMER) return;
+  CHAT_ONLY_TIMER = setTimeout(function () {
+    CHAT_ONLY_TIMER = null;
+    try { syncSphereVisibility(); } catch (e) { /* ignore */ }
+  }, 30);
+}
+function installChatOnlyGuard() {
+  if (CHAT_ONLY_INTERVAL) return;
+  CHAT_ONLY_INTERVAL = setInterval(function () {
+    if (document.getElementById('ch-sphere')) syncSphereVisibility();
+  }, 600);
+  ['pointerdown', 'click', 'keydown'].forEach(function (evt) {
+    document.addEventListener(evt, scheduleSphereVisibility, true);
+  });
+}
+
 function bindSphere() {
   var fab = ensureSphere();
   if (!fab) return;
@@ -6354,6 +6413,14 @@ function bindSphere() {
   fab.__chBound = true;
   fab.addEventListener('pointerdown', function (ev) {
     if (ev.button !== undefined && ev.button !== 0) return;
+    if (!onlyChatSurface()) {
+      // 设置界面刚打开、隐藏逻辑还没跑到的极短窗口：先拦住，别让这次点击传到酒馆，
+      // 否则酒馆会把它当成点了聊天区外部，直接把设置关掉。
+      ev.preventDefault();
+      ev.stopPropagation();
+      syncSphereVisibility();
+      return;
+    }
     var r = fab.getBoundingClientRect();
     SPHERE.drag = { id: ev.pointerId, sx: ev.clientX, sy: ev.clientY, ox: r.left, oy: r.top, moved: false };
     try { fab.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
@@ -6381,8 +6448,16 @@ function bindSphere() {
     togglePop();
   });
   fab.addEventListener('pointercancel', function () { SPHERE.drag = null; });
+  fab.addEventListener('click', function (ev) {
+    if (!onlyChatSurface()) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      syncSphereVisibility();
+    }
+  });
   window.addEventListener('resize', function () { var p = spherePos(); if (p) applySpherePos(p); });
   refreshMini();
+  installChatOnlyGuard();
 }
 
 function ensurePop() {
@@ -6452,8 +6527,8 @@ function placePop(keepHeight) {
   var innerH = gridEl ? gridEl.offsetHeight : (bodyEl ? bodyEl.scrollHeight : 260);
   var nat = innerH + (headEl ? headEl.offsetHeight : 38) + 22;
 
-  var fw = fab ? (fab.offsetWidth || 40) : 40;
-  var fh = fab ? (fab.offsetHeight || 40) : 40;
+  var fw = fab ? (fab.offsetWidth || 20) : 20;
+  var fh = fab ? (fab.offsetHeight || 20) : 20;
   var fr = fab ? fab.getBoundingClientRect() : { left: M, right: M + fw, top: vh - 140, bottom: vh - 100 };
   var centerY = (fr.top + fr.bottom) / 2;
   var down = centerY <= vh / 2;                 // 球在上半屏 → 浮窗向下展开
@@ -9321,6 +9396,9 @@ function doSaveSettings() {
 // ------------------------------- 自更新 ----------------------------------
 var EXT_REPO = 'https://github.com/SCNIE/card-harbor';
 var EXT_RAW = 'https://raw.githubusercontent.com/SCNIE/card-harbor/main/';
+// 当前脚本的真实路径，用来反推扩展目录名（zip 安装的目录常带 -main 后缀）
+var SELF_SRC = '';
+try { SELF_SRC = String((document.currentScript && document.currentScript.src) || ''); } catch (e) { SELF_SRC = ''; }
 
 // 安装器是匿名 git clone，私有仓库它拉不到；先探一下 raw 能不能读，能读才敢删旧的
 async function extRepoReadable() {
@@ -9359,6 +9437,29 @@ async function extApi(path, body) {
   return out;
 }
 
+function extSelfName() {
+  var m = SELF_SRC.match(/\/extensions\/(.+?)\/[^\/]+(?:\?|#|$)/);
+  return m ? decodeURIComponent(m[1]) : 'card-harbor';
+}
+
+// 删除旧目录：404 视为“本来就没有”，继续装；其它错误才算失败
+async function deleteExt(selfName) {
+  var names = [selfName, 'card-harbor'];
+  names = names.filter(function (n, i) { return n && names.indexOf(n) === i; });
+  for (var i = 0; i < names.length; i++) {
+    var r = await extApi('/api/extensions/delete', { extensionName: names[i], global: false });
+    if (!r.ok && r.status === 403) r = await extApi('/api/extensions/delete', { extensionName: names[i], global: true });
+    if (r.ok) return r;
+    if (r.status === 404) continue;
+    return r;
+  }
+  return { ok: true, status: 404, text: '' };
+}
+
+function reloadSoon(ms) {
+  setTimeout(function () { try { location.reload(); } catch (e) { /* ignore */ } }, ms || 800);
+}
+
 async function runSelfUpdate() {
   var btn = $('ch-selfupdate');
   var box = $('ch-updateinfo');
@@ -9373,52 +9474,70 @@ async function runSelfUpdate() {
     say2('正在检查更新…');
     var remoteVer = await fetchRemoteVersion();
     var remoteNewer = !!remoteVer && verNum(remoteVer) > verNum(VERSION);
-    var up = await extApi('/api/extensions/update', { extensionName: 'card-harbor', global: false });
-    if (!up.ok && up.status === 403) up = await extApi('/api/extensions/update', { extensionName: 'card-harbor', global: true });
+    var selfName = extSelfName();
+
+    // 1) 宿主原生更新（只对 git 目录有效）
+    var up = await extApi('/api/extensions/update', { extensionName: selfName, global: false });
+    if (!up.ok && up.status === 403) up = await extApi('/api/extensions/update', { extensionName: selfName, global: true });
     if (up.ok) {
       var j = null;
       try { j = JSON.parse(up.text); } catch (e) { j = null; }
       if (j && j.isUpToDate) {
-        // 宿主有时拿本地 git 判断“已最新”，但远端 manifest 明确有更高版本 → 别信它，走删旧装新
         if (!remoteNewer) {
           say2('已经是最新版（v' + VERSION + (remoteVer ? ' / 远端 v' + remoteVer : '') + '）');
           return;
         }
         say2('远端已是 v' + remoteVer + '，本地还是 v' + VERSION + '，准备重装…');
       } else {
-        say2('已更新到 ' + ((j && j.shortCommitHash) || '最新版本') + '，刷新页面后生效');
+        say2('已更新到 ' + ((j && j.shortCommitHash) || '最新版本') + '，正在刷新页面…');
+        reloadSoon(800);
         return;
       }
     }
-    // 原生更新不可用（不是 git 目录 / 仓库私有）→ 先确认仓库可匿名读取，再删旧装新
-    var readable = await extRepoReadable();
-    if (!readable) {
+
+    // 2) 仓库必须匿名可读，否则删了也装不回来
+    if (!remoteVer) {
       say2('仓库现在是私有的，手机端无法匿名拉取。请先在 GitHub 把 SCNIE/card-harbor 临时改成 Public，再点一次这个按钮。', true);
       return;
     }
+
     var yes = await askConfirm({
       title: '自动删旧版并重装？',
-      detailHtml: '当前 v' + VERSION + '。会把扩展目录删掉再重新 clone 一次（导入台账和聊天记录存在浏览器 / 酒馆本地，不会丢）。',
+      detailHtml: '当前 v' + VERSION + '，远端 v' + remoteVer + '。会把扩展目录删掉再重新装一次（导入台账和聊天记录存在浏览器 / 酒馆本地，不会丢）。',
       okText: '删旧装新',
       cancelText: '取消'
     });
     if (!yes) { say2('已取消'); return; }
+
     say2('正在删除旧版本…');
-    var del = await extApi('/api/extensions/delete', { extensionName: 'card-harbor', global: false });
-    if (!del.ok && del.status === 403) del = await extApi('/api/extensions/delete', { extensionName: 'card-harbor', global: true });
-    if (!del.ok && del.status !== 404) {
-      say2('删除失败：' + (del.text || del.error || ('HTTP ' + del.status)), true);
+    var del = await deleteExt(selfName);
+    if (!del.ok) {
+      say2('删除失败：' + (del.text || del.error || ('HTTP ' + del.status)) + '　已中止，未动安装。', true);
       return;
     }
+
     say2('正在安装最新版…');
     var inst = await extApi('/api/extensions/install', { url: EXT_REPO, global: false, branch: 'main' });
     if (!inst.ok && inst.status === 403) inst = await extApi('/api/extensions/install', { url: EXT_REPO, global: true, branch: 'main' });
+    if (!inst.ok) {
+      // 刚删完目录，宿主偶尔要缓一下才认，等 1.2s 再试一次
+      await new Promise(function (r) { setTimeout(r, 1200); });
+      say2('正在重试安装…');
+      inst = await extApi('/api/extensions/install', { url: EXT_REPO, global: false, branch: 'main' });
+      if (!inst.ok && inst.status === 403) inst = await extApi('/api/extensions/install', { url: EXT_REPO, global: true, branch: 'main' });
+    }
+    if (!inst.ok) {
+      // 最后兜底：直接装仓库打好的 zip 包
+      say2('git 安装失败，改用 zip 包…');
+      inst = await extApi('/api/extensions/install', { url: EXT_REPO + '/archive/refs/heads/main.zip', global: false });
+      if (!inst.ok && inst.status === 403) inst = await extApi('/api/extensions/install', { url: EXT_REPO + '/archive/refs/heads/main.zip', global: true });
+    }
     if (!inst.ok) {
       say2('安装失败：' + (inst.text || inst.error || ('HTTP ' + inst.status)) + '　旧目录已删除，请去扩展管理器手动装一次。', true);
       return;
     }
     say2('安装完成，正在刷新页面…');
-    setTimeout(function () { try { location.reload(); } catch (e) { /* ignore */ } }, 700);
+    reloadSoon(1000);
   } catch (e) {
     say2('更新失败：' + errMsg(e), true);
   } finally {
@@ -9540,6 +9659,7 @@ try {
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
+
 
 
 

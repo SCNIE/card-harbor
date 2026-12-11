@@ -891,6 +891,34 @@
   white-space: nowrap;
 }
 
+/* 跳页：一个窄输入框 + 「页」，放在上一页 / 下一页中间，回车或失焦都生效 */
+.ch-pager-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ch-dim);
+  white-space: nowrap;
+}
+
+.ch-pager-jump input {
+  width: 56px;
+  padding: 3px 6px;
+  text-align: center;
+  font-size: 12.5px;
+  border-radius: 7px;
+  border: 1px solid var(--ch-line, #333);
+  background: rgba(255, 255, 255, .05);
+  color: inherit;
+  -moz-appearance: textfield;
+}
+
+.ch-pager-jump input::-webkit-outer-spin-button,
+.ch-pager-jump input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
 /* ------------------------------- 编辑弹层 -------------------------------- */
 .ch-dialog-edit {
   width: min(92vw, 520px);
@@ -1032,6 +1060,10 @@ select#ch-rec-sort {
    现在：网格吃掉剩余高度并自己滚，动作条换行成网格，永不出框。 */
 .ch-dialog-gallery {
   width: min(94vw, 560px);
+  /* border-box：原来按 content-box 算，94vw + 左右各 16px padding 会比屏幕还宽，
+     右边一圈被顶出屏幕（截图里提示文字被裁掉就是这个）。 */
+  box-sizing: border-box;
+  height: min(86vh, 760px);
   max-height: 86vh;
   display: flex;
   flex-direction: column;
@@ -1053,12 +1085,18 @@ select#ch-rec-sort {
 .ch-gal {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  /* 行高写死：以前是 auto 行，84 张图的时候行会被压成十几像素的细条（图片挤在一起看不出来），
+     现在每行固定 104 图 + 32 底，装不下就滚动，跟原来一样一屏一屏往下滑。 */
+  grid-auto-rows: 136px;
   gap: 8px;
   margin: 10px 0 12px;
   padding: 2px;
-  overflow: auto;
-  flex: 1 1 auto;
-  min-height: 96px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  flex: 1 1 0;
+  min-height: 120px;
   max-height: none;
   align-content: start;
 }
@@ -1089,11 +1127,16 @@ select#ch-rec-sort {
   border: 1px solid rgba(255, 255, 255, .08);
   display: flex;
   flex-direction: column;
+  /* 锁死格子高度：行高固定后，格子不能靠内容撑，也不能被压 */
+  height: 136px;
+  min-height: 136px;
 }
 
 .ch-gal-item img {
   width: 100%;
   height: 104px;
+  min-height: 104px;
+  flex: 0 0 104px;
   object-fit: cover;
   display: block;
   cursor: zoom-in;
@@ -1106,6 +1149,9 @@ select#ch-rec-sort {
   justify-content: space-between;
   gap: 4px;
   padding: 3px 6px;
+  flex: 0 0 32px;
+  min-height: 32px;
+  overflow: hidden;
 }
 
 .ch-gal-note {
@@ -1154,8 +1200,12 @@ select#ch-rec-sort {
 }
 
 @media (max-width: 480px) {
-  .ch-gal-item img { height: 84px; }
-  .ch-gal { grid-template-columns: repeat(auto-fill, minmax(78px, 1fr)); }
+  .ch-gal { grid-auto-rows: 116px; grid-template-columns: repeat(auto-fill, minmax(78px, 1fr)); }
+  .ch-gal-item { height: 116px; min-height: 116px; }
+  .ch-gal-item img { height: 84px; min-height: 84px; flex: 0 0 84px; }
+  .ch-gal-foot { flex: 0 0 32px; min-height: 32px; }
+  .ch-gal-note { font-size: 10px; }
+  .ch-gal-copy { padding: 1px 4px; }
 }
 
 /* ------------------------------ 图库页 ------------------------------ */

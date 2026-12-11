@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.8.4';
+var VERSION = '1.8.5';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次改了正文图片的处理（抽出地址、留 Markdown、写进 gallery），
 // 所以 1.6.3 只让蜜丝来源的卡按新规则重写一遍。
@@ -7021,6 +7021,7 @@ function buildUI() {
   Array.prototype.forEach.call(document.querySelectorAll('.ch-tab'), function (b) {
     b.addEventListener('click', function () { switchTab(b.getAttribute('data-tab')); });
   });
+  bindDrawerSwipe();
 
   $('ch-source').addEventListener('change', function () {
     cfg.source = $('ch-source').value;
@@ -7197,6 +7198,54 @@ function toggleDrawer(force) {
   }
   var mini = $('ch-mini');
   if (mini) mini.hidden = !!want || !cfg || cfg.showMini === false || cfg.miniHidden;
+}
+
+// 主界面左右滑动切区域：浏览 → 记录 → 图库 → 设置。
+// 硬阈值：横向位移要超过屏幕宽度的 1/3 才认（一点抖动不会误翻），
+// 且必须横向位移明显大于纵向，避免和列表上下滚动打架。
+// 只在「主界面」生效：任何弹层（图库弹层 / 大图 / 确认框）开着的时候手势全部放行给弹层。
+var TAB_ORDER = ['browse', 'recs', 'lib', 'cfg'];
+function bindDrawerSwipe() {
+  var d = $('ch-drawer');
+  if (!d || d.__chSwipeBound) return;
+  d.__chSwipeBound = true;
+  var sx = 0, sy = 0, at = 0, active = false;
+  function blocked(t) {
+    if (document.querySelector('.ch-mask')) return true;
+    var tag = String((t && t.tagName) || '').toUpperCase();
+    return /^(INPUT|TEXTAREA|SELECT|OPTION)$/.test(tag);
+  }
+  d.addEventListener('pointerdown', function (e) {
+    if (e.pointerType === 'mouse' && e.button !== 0) { active = false; return; }
+    if (blocked(e.target)) { active = false; return; }
+    active = true;
+    sx = e.clientX;
+    sy = e.clientY;
+    at = Date.now();
+  }, { passive: true });
+  d.addEventListener('pointerup', function (e) {
+    if (!active) return;
+    active = false;
+    if (document.querySelector('.ch-mask')) return;   // 手势过程中弹了层东西 → 让弹层自己处理
+    if (Date.now() - at > 1200) return;              // 长按拖着的不算滑动
+    var dx = e.clientX - sx;
+    var dy = e.clientY - sy;
+    var w = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
+    if (!w) return;
+    // 手机上面板就是整屏，1/3 屏 = 1/3 面板宽；桌面上面板只有 460px，
+    // 按整个窗口的 1/3 算就没法在面板里划出来，所以取「面板宽」和「窗口宽」里较小的那个。
+    var refW = Math.min(w, d.clientWidth || w);
+    var need = Math.max(80, refW / 3);
+    if (Math.abs(dx) < need) return;                 // 没划过 1/3 屏，不切
+    if (Math.abs(dx) < Math.abs(dy) * 1.4) return;   // 竖向为主 → 是在滚列表
+    var i = TAB_ORDER.indexOf(UI.tab);
+    if (i < 0) return;
+    var n = dx < 0 ? i + 1 : i - 1;                  // 左滑去下一个区域，右滑回上一个
+    if (n < 0) { flash('已经是第一个区域了', 1400, 'info'); return; }
+    if (n >= TAB_ORDER.length) { flash('已经是最后一个区域了', 1400, 'info'); return; }
+    switchTab(TAB_ORDER[n]);
+  }, { passive: true });
+  d.addEventListener('pointercancel', function () { active = false; }, { passive: true });
 }
 
 function switchTab(tab) {
@@ -7461,12 +7510,41 @@ function buildPager(box, opts) {
   next.disabled = page >= pages;
   next.addEventListener('click', function () { if (opts.onGo) opts.onGo(page + 1); });
 
+  // 跳页：输入页码回车（或点「跳」）直接翻过去。
+  // 几十页的时候靠上一页/下一页一下下点太慢，这里只放一个 56px 的窄输入框。
+  var jumpWrap = el('span', 'ch-pager-jump');
+  var jumpInput = document.createElement('input');
+  jumpInput.type = 'number';
+  jumpInput.min = '1';
+  jumpInput.max = String(pages);
+  jumpInput.step = '1';
+  jumpInput.placeholder = String(page);
+  jumpInput.setAttribute('inputmode', 'numeric');
+  jumpInput.setAttribute('aria-label', '跳转到第几页');
+  jumpWrap.appendChild(document.createTextNode('跳至'));
+  jumpWrap.appendChild(jumpInput);
+  jumpWrap.appendChild(document.createTextNode('页'));
+  function doJump() {
+    var raw = String(jumpInput.value || '').trim();
+    if (!raw) return;
+    var n = parseInt(raw, 10);
+    if (!isFinite(n) || n < 1) n = 1;
+    if (n > pages) n = pages;
+    jumpInput.value = '';
+    if (n === page) { flash('已经在第 ' + page + ' 页', 1600, 'info'); return; }
+    if (opts.onGo) opts.onGo(n);
+  }
+  jumpInput.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); doJump(); return; }
+    if (e.key === 'Escape') { jumpInput.value = ''; jumpInput.blur(); }
+  });
+  jumpInput.addEventListener('blur', function () { if (String(jumpInput.value || '').trim()) doJump(); });
+
   var info = el('span', 'ch-pager-info', '第 ' + page + ' / ' + pages + ' 页'
     + (opts.total ? (' · 共 ' + opts.total + ' ' + (opts.unit || '条')) : ''));
 
-  // 抽屉只有 460px 宽（手机更窄），「跳到第几页」这一串会把翻页条挤成两行。
-  // 翻页条只留「上一页 / 下一页 / 页码」，要跳页直接连点或用搜索。
   box.appendChild(prev);
+  box.appendChild(jumpWrap);
   box.appendChild(next);
   box.appendChild(info);
 }
@@ -8935,7 +9013,7 @@ function openViewer(mask, list, start) {
   var prev = el('button', 'ch-gal-big-nav ch-gal-big-prev', '‹');
   var next = el('button', 'ch-gal-big-nav ch-gal-big-next', '›');
   var cnt = el('div', 'ch-gal-big-count', '');
-  var hint = el('div', 'ch-gal-big-close', '左右滑动切换 · 点空白处关闭');
+  var hint = el('div', 'ch-gal-big-close', '点左侧 1/3 上一张 · 右侧 1/3 下一张 · 中间退出（也可左右滑）');
   big.appendChild(img);
   big.appendChild(prev);
   big.appendChild(next);
@@ -8951,7 +9029,7 @@ function openViewer(mask, list, start) {
     next.disabled = idx >= list.length - 1;
     img.src = it.url;
     img.dataset.idx = String(idx);
-    hint.textContent = (it.local ? '本地图片' : '外链图片') + ' · 左右滑动切换 · 点空白处关闭';
+    hint.textContent = (it.local ? '本地图片' : '外链图片') + ' · 左 1/3 上一张 · 右 1/3 下一张 · 中间退出';
   }
 
   function go(d) {
@@ -8987,10 +9065,27 @@ function openViewer(mask, list, start) {
   function end(e) {
     if (!down) return;
     down = false;
-    var dx = (e && e.clientX !== undefined) ? (e.clientX - sx) : 0;
+    var x = (e && e.clientX !== undefined) ? e.clientX : sx;
+    var y = (e && e.clientY !== undefined) ? e.clientY : sy;
+    var dx = x - sx, dy = y - sy;
     img.style.transform = '';
-    if (Math.abs(dx) > 60) { go(dx < 0 ? 1 : -1); return; }
-    if (!moved) closeBig();   // 没滑也没翻 → 点空白只回上一级
+    // 滑动翻页（保留）：横向拖过 60px 就算翻
+    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy)) { go(dx < 0 ? 1 : -1); return; }
+    if (Math.abs(dx) > 16 || Math.abs(dy) > 16) return;   // 拖了一下但够不上翻页 → 不当作点击
+    // 点击分区：左 1/3 上一张，右 1/3 下一张，中间 1/3 退出
+    var w = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
+    if (!w) { closeBig(); return; }
+    if (x < w / 3) {
+      if (idx > 0) go(-1);
+      else flash('已经是第一张了', 1200, 'info');
+      return;
+    }
+    if (x > w * 2 / 3) {
+      if (idx < list.length - 1) go(1);
+      else flash('已经是最后一张了', 1200, 'info');
+      return;
+    }
+    closeBig();   // 中间 1/3：回上一级（悬浮窗第二层 / 图库弹层）
   }
   big.addEventListener('pointerup', end);
   big.addEventListener('pointercancel', function () {

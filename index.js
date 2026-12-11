@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.8.2';
+var VERSION = '1.8.3';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次改了正文图片的处理（抽出地址、留 Markdown、写进 gallery），
 // 所以 1.6.3 只让蜜丝来源的卡按新规则重写一遍。
@@ -68,7 +68,9 @@ var DEFAULTS = {
   showWand: false,        // 宿主自带魔法棒，默认不再自造按钮（没有魔法棒时自动兜底显示）
   wandDirect: true,       // 点魔法棒直接开仓库（关掉则只挂在原生扩展菜单里）
   showMini: true,
-  miniHidden: false
+  miniHidden: false,
+  // 调试钩子：'1' 时把 importOne / removeCardImages 这类有副作用的函数挂到 window.__cardHarborDev
+  debug: ''
 };
 
 var USER_TOKEN = '{{user}}';
@@ -180,7 +182,7 @@ function ensureSettings() {
   saved.browsePageSize = Number(saved.browsePageSize);
   if (['updated', 'imported', 'importeddesc', 'alpha', 'alphadesc', 'fav', 'used', 'random']
     .indexOf(String(saved.recSort)) < 0) saved.recSort = 'updated';
-  if (['auto', 'tauri', 'direct', 'relay'].indexOf(saved.transport) < 0) saved.transport = 'auto';
+  if (['auto', 'tauri', 'host', 'direct', 'relay'].indexOf(saved.transport) < 0) saved.transport = 'auto';
   if (['inplace', 'copy'].indexOf(saved.updateMode) < 0) saved.updateMode = 'inplace';
   if (['missai', 'soulai', 'chub', 'meimo'].indexOf(saved.source) < 0) saved.source = 'missai';
   // 图片库子目录：只留安全字符，避免 ch_name 带 / 或 .. 写到别的地方
@@ -210,6 +212,7 @@ var DB_BACKEND = 'ls';
 var DB_IDB = null;
 var DB_DIRTY = false;
 var DB_TIMER = null;
+var DB_RETRY_TIMER = null;
 var DB_FAILED_ONCE = false;
 var DB_KEY_IDB = 'card-harbor.db';
 
@@ -295,10 +298,24 @@ async function initDB() {
     var stored = await idbReq('readonly', function (s) { return s.get(DB_KEY_IDB); });
     if (typeof stored === 'string') { try { stored = JSON.parse(stored); } catch (e) { stored = null; } }
     if (stored && stored.items && Object.keys(stored.items).length) {
-      // IDB 里条数更多说明它才是最新的（localStorage 那份可能是写失败前的旧副本）
-      var curCount = DB && DB.items ? Object.keys(DB.items).length : 0;
-      if (Object.keys(stored.items).length > curCount) {
-        DB = stored;
+      // 按条合并而不是整份替换：boot() 里 initDB() 是异步的，
+      // 这中间用户点收藏 / 触发的导入已经写进了内存，整份覆盖会把它们抹掉。
+      // 两边同一条时取 updatedAt（没有就 at）较新的那份。
+      if (!DB || !DB.items) DB = emptyDB();
+      var merged = 0;
+      Object.keys(stored.items).forEach(function (k) {
+        var mine = DB.items[k];
+        var theirs = stored.items[k];
+        if (!theirs) return;
+        if (!mine) { DB.items[k] = theirs; merged++; return; }
+        var mt = Number(mine.updatedAt || mine.at || 0);
+        var tt = Number(theirs.updatedAt || theirs.at || 0);
+        if (tt > mt) { DB.items[k] = theirs; merged++; }
+      });
+      DB.v = Math.max(Number(DB.v) || 1, Number(stored.v) || 1);
+      if (merged) {
+        scheduleDBWrite();
+        log('记录库与 IndexedDB 合并：补进 ' + merged + ' 条');
         try { if (typeof renderRecs === 'function') renderRecs(); } catch (e) { /* UI 还没就绪 */ }
       }
     } else if (DB && DB.items && Object.keys(DB.items).length) {
@@ -337,31 +354,40 @@ function scheduleDBWrite() {
 }
 
 function flushDB() {
-  if (!DB_DIRTY || !DB || DB_BACKEND !== 'idb' || !DB_IDB) return;
+  if (DB_DIRTY !== true || !DB || DB_BACKEND !== 'idb' || !DB_IDB) return Promise.resolve(false);
   DB_DIRTY = false;
   if (DB_TIMER) { clearTimeout(DB_TIMER); DB_TIMER = null; }
   var snap = JSON.stringify(DB);
   if (snap.length < 1500000) {
     try { window.localStorage.setItem(DB_KEY, snap); } catch (e) { /* ignore */ }
   }
-  idbReq('readwrite', function (s) { return s.put(snap, DB_KEY_IDB); }).catch(function (e) {
+  return idbReq('readwrite', function (s) { return s.put(snap, DB_KEY_IDB); }).then(function () {
+    return true;
+  }).catch(function (e) {
     warn('记录库写入 IndexedDB 失败，回退 localStorage', e);
+    // 写失败就别把 dirty 清掉：留着下一次重试，否则这段改动就永久丢了
+    DB_DIRTY = true;
     try {
       window.localStorage.setItem(DB_KEY, JSON.stringify(DB));
+      return true;
     } catch (e2) {
       if (!DB_FAILED_ONCE) {
         DB_FAILED_ONCE = true;
         toast('记录库写入失败：存储已满，建议先导出记录', 'error');
       }
+      if (!DB_RETRY_TIMER) {
+        DB_RETRY_TIMER = setTimeout(function () { DB_RETRY_TIMER = null; try { flushDB(); } catch (e3) { /* ignore */ } }, 3000);
+      }
+      return false;
     }
   });
 }
 
 // 强刷：导入 / 删除这种"丢一条就心疼"的动作走这里，不等 400ms 防抖。
 function flushDBNow() {
-  if (!DB) return;
+  if (!DB) return Promise.resolve(false);
   DB_DIRTY = true;
-  try { flushDB(); } catch (e) { /* ignore */ }
+  try { return flushDB(); } catch (e) { return Promise.resolve(false); }
 }
 
 window.addEventListener('pagehide', function () { try { flushDB(); } catch (e) { /* ignore */ } });
@@ -729,7 +755,12 @@ async function request(url, opt) {
   var allowRelay = (opt.method || 'GET') === 'GET';
   var order = [];
   if (opt.transport) order = [opt.transport];
-  else if (cfg.transport === 'tauri') order = ['tauri'];
+  else if (cfg.transport === 'tauri') {
+    // 用户选了「只用 Tauri 原生 HTTP」，但手机端的 __TAURI__ 里没有 http 模块：
+    // 这种情况直接回退，别让所有请求都死在 tauri:不可用 上（设置项看不出来）。
+    if (tauriAvailable()) order = ['tauri'];
+    else { order = ['host', 'direct']; warn('Tauri HTTP 不可用，本次按 宿主代理 → 直连 处理'); }
+  }
   else if (cfg.transport === 'host') order = allowRelay ? ['host'] : ['direct'];
   else if (cfg.transport === 'direct') order = ['direct'];
   else if (cfg.transport === 'relay') order = allowRelay ? ['relay'] : ['direct'];
@@ -943,7 +974,8 @@ var missai = {
     var r = await getJson(url, this.headers());
     if (!r.ok) return { ok: false, error: r.error };
     var j = r.data || {};
-    if (j.code !== 0 && j.code !== undefined) {
+    // 有的图床把 code 序列化成字符串 "0"，别把它当失败
+    if (j.code !== 0 && j.code !== undefined && j.code !== null && String(j.code) !== '0') {
       return { ok: false, error: '接口 code=' + j.code + ' ' + (j.msg || '') };
     }
     var data = j.data;
@@ -970,7 +1002,7 @@ var missai = {
       name: raw.name || raw.characterName || raw.workName || raw.title || '未命名',
       author: raw.authorName || raw.creator || '',
       summary: String(raw.summary || raw.reason || '').trim(),
-      tags: uniqTags(tags, 8),
+      tags: uniqTags(tags, 8, true),
       cover: raw.avatarURL || raw.coverURL || '',
       rev: raw.UpdatedAt || raw.updatedAt || '',
       updated: raw.UpdatedAt || raw.updatedAt || raw.publishedAt || '',
@@ -1096,7 +1128,7 @@ var soulai = {
       name: raw.roleName || raw.name || '未命名',
       author: raw.author || raw.creatorName || '',
       summary: String(raw.remark || raw.summary || '').trim(),
-      tags: uniqTags(splitTagString(raw.aiTags), 8),
+      tags: uniqTags(splitTagString(raw.aiTags), 8, true),
       cover: raw.roleIcon ? (this.base() + raw.roleIcon) : '',
       rev: raw.updateTime ? String(raw.updateTime) : '',
       updated: raw.updateTime ? String(raw.updateTime) : '',
@@ -1645,8 +1677,43 @@ var IMG_DL_CACHE = Object.create(null);
 // store.story6688.com 这类站直连会被 CORS 拦，每张图都要白等一次超时才轮到 wsrv，
 // 200 张就是几十分钟。记住通道后第一下就能命中，速度快一个数量级。
 var IMG_HOST_CHANNEL = Object.create(null);
+// 下载过的原图（base64）留在内存里复用，但不能无限长：
+// 一张 44 图 4K 的 CG 卡光这一份就是上百 MB，手机直接被回收。
+// 按总字节给个上限，超了从最早进来的开始丢。
+var IMG_DL_BYTES = 0;
+var IMG_DL_ORDER = [];
+var IMG_DL_MAX_BYTES = 64 * 1024 * 1024;
 
-function fetchBytesOnce(url, ms) {
+function imgCacheGet(url) {
+  return IMG_DL_CACHE[url] || null;
+}
+
+function imgCachePut(url, res) {
+  if (!url || !res) return res;
+  if (IMG_DL_CACHE[url]) return res;
+  IMG_DL_CACHE[url] = res;
+  IMG_DL_ORDER.push(url);
+  IMG_DL_BYTES += Number(res.bytes) || 0;
+  while (IMG_DL_BYTES > IMG_DL_MAX_BYTES && IMG_DL_ORDER.length > 1) {
+    var k = IMG_DL_ORDER.shift();
+    var v = IMG_DL_CACHE[k];
+    if (!v) continue;
+    IMG_DL_BYTES -= Number(v.bytes) || 0;
+    delete IMG_DL_CACHE[k];
+  }
+  return res;
+}
+
+function imgCacheDel(url) {
+  var v = IMG_DL_CACHE[url];
+  if (!v) return;
+  IMG_DL_BYTES = Math.max(0, IMG_DL_BYTES - (Number(v.bytes) || 0));
+  delete IMG_DL_CACHE[url];
+  var at = IMG_DL_ORDER.indexOf(url);
+  if (at >= 0) IMG_DL_ORDER.splice(at, 1);
+}
+
+async function fetchBytesOnce(url, ms) {
   var ctrl = null, timer = null;
   var init = { method: 'GET', cache: 'no-cache' };
   try {
@@ -1655,13 +1722,12 @@ function fetchBytesOnce(url, ms) {
       init.signal = ctrl.signal;
       timer = setTimeout(function () { try { ctrl.abort(); } catch (e) { /* ignore */ } }, ms);
     }
-    return fetch(url, init).then(async function (res) {
-      if (!res.ok) return { ok: false, status: res.status };
-      var buf = await res.arrayBuffer();
-      return { ok: true, status: res.status, buf: buf, type: res.headers.get('content-type') || '' };
-    });
+    var res = await fetch(url, init);
+    if (!res.ok) return { ok: false, status: res.status };
+    var buf = await res.arrayBuffer();
+    return { ok: true, status: res.status, buf: buf, type: res.headers.get('content-type') || '' };
   } finally {
-    if (timer) setTimeout(function () { clearTimeout(timer); }, ms + 50);
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -1699,6 +1765,11 @@ async function downloadImageOnce(url) {
         if (host) IMG_HOST_CHANNEL[host] = ch.name;
         return res;
       }
+      // 源站明确说没有这张图：换通道、重试都是白等，直接收工
+      if (r && (r.status === 404 || r.status === 410)) {
+        if (host && pref) delete IMG_HOST_CHANNEL[host];
+        return { dead: true, status: r.status };
+      }
     } catch (e) { /* 换下一条 */ }
   }
   // 记住的通道这回没成（站点抽风 / 图换了 CDN），清掉记忆，下一轮重新摸
@@ -1711,14 +1782,13 @@ async function downloadImageOnce(url) {
 // 用户看到的就是「开场白里有图打不开」。仍然失败的会在卡里标记 localFailed，
 // 图库页有「复查缺图」按钮手动补。
 async function downloadImageBytes(url, opts) {
-  if (IMG_DL_CACHE[url]) return IMG_DL_CACHE[url];
+  var cached = imgCacheGet(url);
+  if (cached) return cached;
   var tries = (opts && opts.tries) || 3;
   for (var t = 0; t < tries; t++) {
     var res = await downloadImageOnce(url);
-    if (res) {
-      IMG_DL_CACHE[url] = res;
-      return res;
-    }
+    if (res && res.dead) return null;   // 404 / 410：别再重试，也别再换通道
+    if (res) return imgCachePut(url, res);
     if (t < tries - 1) await sleepMs(400 + t * 700 + Math.random() * 300);
   }
   return null;
@@ -1726,12 +1796,19 @@ async function downloadImageBytes(url, opts) {
 
 // 写进酒馆本地图片库，返回可直接用的地址（/user/images/<dir>/<file>）
 async function saveImageToLib(b64, format, filename) {
+  var ctrl = null, timer = null;
   try {
-    var res = await fetch('/api/images/upload', {
+    var init = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ image: b64, format: format, ch_name: imgLibDir(), filename: filename })
-    });
+    };
+    if (typeof AbortController === 'function') {
+      ctrl = new AbortController();
+      init.signal = ctrl.signal;
+      timer = setTimeout(function () { try { ctrl.abort(); } catch (e) { /* ignore */ } }, 30000);
+    }
+    var res = await fetch('/api/images/upload', init);
     var txt = await res.text();
     if (!res.ok) return { ok: false, error: 'HTTP ' + res.status + ' ' + txt.slice(0, 80) };
     var j = null;
@@ -1739,12 +1816,20 @@ async function saveImageToLib(b64, format, filename) {
     var p = (j && j.path) || '';
     if (!p) return { ok: false, error: '接口没返回路径' };
     return { ok: true, url: '/' + String(p).replace(/^\/+/, '') };
-  } catch (e) { return { ok: false, error: errMsg(e) }; }
+  } catch (e) {
+    return { ok: false, error: errMsg(e) };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
-function libFileName(cid, idx, format) {
-  var base = String(cid || 'card').replace(/^char-/, '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'card';
-  return 'ch_' + base + '_' + idx;
+// 文件名按「来源地址」取摘要：同一张图重复导入会落到同一个名字（幂等、天然去重），
+// 不同卡 / 不同图不会互相覆盖。旧写法按「站点 id + 序号」拼，中文名的本地 JSON 卡
+// 会被过滤成空、全部塌到 ch_card_1…，只能靠加时间戳兜底，于是老文件越堆越多。
+// 扩展名由 /api/images/upload 的 format 自己拼，这里只给主名。
+function libFileName(seed, idx) {
+  var key = String(seed || '').trim() || String(idx || '');
+  return 'ch_' + hash64(key);
 }
 
 // 一张卡里所有「非头像」的图片：正文里的插图 + 各来源自己的画廊字段。
@@ -1934,7 +2019,7 @@ async function localizeCardImages(card, mapped) {
       var dl = await downloadImageBytes(job.url);
       if (!dl) { failCount++; job.im.localFailed = true; done++; continue; }
       var fmt = imgExtOf(job.url, dl.type);
-      var name = libFileName(cid, job.idx, fmt);
+      var name = libFileName(job.url, job.idx);
       var saved = await saveImageToLib(dl.b64, fmt, name);
       if (!saved.ok) {
         // 同名文件已存在时接口会直接失败；换个带时间戳的名字再试一次
@@ -2053,7 +2138,7 @@ async function localizeExistingCard(rec) {
     name: d.name,
     creator: d.creator,
     character_version: d.character_version,
-    tags: (d.tags || []).join(', '),
+    tags: (d.tags || []).slice(),
     creator_notes: d.creator_notes,
     description: d.description,
     personality: d.personality,
@@ -2062,7 +2147,7 @@ async function localizeExistingCard(rec) {
     mes_example: d.mes_example,
     system_prompt: d.system_prompt,
     post_history_instructions: d.post_history_instructions,
-    alternate_greetings: (d.alternate_greetings || []).join('\n'),
+    alternate_greetings: asArray(d.alternate_greetings),
     note: rec.note || '',
     extensions: d.extensions
   };
@@ -3944,6 +4029,8 @@ function quickReconcile() {
       var av = String((c && c.avatar) || '');
       if (!av || byAv[av]) return;
       var d = cardDataOf(c) || {};
+      // 同 scanLibrary：没图的卡不进台账（开关关掉时才登记）
+      if (cfg.recordOnlyWithImages !== false && !cardLooksImageful(d)) return;
       var nm = fpNorm(String(d.name || (c && c.name) || ''));
       if (nm && byName[nm]) return; // 已有这条卡的记录（可能只是还没绑定），交给整库对账去绑
       var rec = localRecFromChar(c);
@@ -5458,20 +5545,30 @@ function refreshRecSnapshot(rec, c) {
   var changed = false;
   if (d.name && String(d.name) !== rec.name) { rec.name = String(d.name); changed = true; }
   if (d.first_mes || d.description) {
-    try {
-      var fp = fpFullOf(d.name, d.first_mes || '', d.description || '');
-      if (fp && rec.fpFull !== fp) { rec.fpFull = fp; rec.hash = fp; changed = true; }
-      var fm = fpMainOf(d.name, d.first_mes || '');
-      if (fm && rec.fpMain !== fm) { rec.fpMain = fm; changed = true; }
-    } catch (e) { /* ignore */ }
+    // 先用一遍「不规范化、不正则」的轻签名判断正文到底变没变。
+    // 整库对账在每次「角色列表已加载」和每次打开面板都会跑，原来这里是
+    // 每张卡都做 NFKC + 两条正则 + 两次哈希 + 字符反转，500 张卡就是几十 MB 的白算。
+    var srcSig = hash32(String(d.first_mes || '') + '\u0000' + String(d.description || ''));
+    if (rec.fpSrc !== srcSig) {
+      rec.fpSrc = srcSig;
+      changed = true;
+      try {
+        var fp = fpFullOf(d.name, d.first_mes || '', d.description || '');
+        if (fp) { rec.fpFull = fp; rec.hash = fp; }
+        var fm = fpMainOf(d.name, d.first_mes || '');
+        if (fm) rec.fpMain = fm;
+      } catch (e) { /* ignore */ }
+      if (d.description) {
+        var desc = clip(String(d.description).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160);
+        if (desc) rec.desc = desc;
+      }
+    } else if (!rec.desc && d.description) {
+      rec.desc = clip(String(d.description).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160);
+    }
   }
   if (Array.isArray(d.tags) && d.tags.length) {
     var tags = d.tags.slice(0, 8).map(function (t) { return String(t); });
     if ((rec.tags || []).join('|') !== tags.join('|')) { rec.tags = tags; changed = true; }
-  }
-  if (d.description) {
-    var desc = clip(String(d.description).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), 160);
-    if (desc && rec.desc !== desc) { rec.desc = desc; changed = true; }
   }
   if (Array.isArray(d.tags)) rec.chars = d.tags.length;
   return changed;
@@ -5482,6 +5579,32 @@ function refreshRecSnapshot(rec, c) {
 // - 原生里已经没有的卡：local 记录删掉，站点记录解绑保留（之后还能一键重新导入）；
 // - 全程只用前端已加载的列表，不再整库 /api/characters/all、也不再逐张 /api/characters/get，
 //   手机上不会再出现「扫到一半卡住/闪退」。
+// 「这张卡有没有正文图」的廉价判据：只做 indexOf，不做正则 / 不深扫，
+// 整库对账时给几百张卡跑也不会把主线程占住（正式的清单仍然由 cardImageList 出）。
+function cardLooksImageful(d) {
+  if (!d || typeof d !== 'object') return false;
+  var keys = ['description', 'first_mes', 'mes_example', 'scenario', 'system_prompt', 'post_history_instructions'];
+  for (var i = 0; i < keys.length; i++) {
+    var t = d[keys[i]];
+    if (typeof t === 'string' && (t.indexOf('<img') >= 0 || t.indexOf('![') >= 0 || t.indexOf('url(') >= 0)) return true;
+  }
+  var alts = asArray(d.alternate_greetings);
+  for (var j = 0; j < alts.length; j++) {
+    var g = alts[j];
+    if (typeof g === 'string' && (g.indexOf('<img') >= 0 || g.indexOf('![') >= 0 || g.indexOf('url(') >= 0)) return true;
+  }
+  var exts = (d.extensions && typeof d.extensions === 'object') ? d.extensions : null;
+  if (!exts) return false;
+  var any = false;
+  ['cardharbor', 'missai', 'soulai', 'chub', 'meimo'].forEach(function (k) {
+    var e = exts[k];
+    if (!e || typeof e !== 'object') return;
+    if (Array.isArray(e.images) && e.images.length) any = true;
+    if (Array.isArray(e.gallery) && e.gallery.length) any = true;
+  });
+  return any;
+}
+
 async function scanLibrary(onProgress) {
   var chars = charsFromCtx();
   if (!chars.length) chars = await listCharacters(); // 冷启动前端列表还没加载时兜一次
@@ -5600,6 +5723,9 @@ async function scanLibrary(onProgress) {
     var av2 = String(c2.avatar);
     if (byAvatar[av2]) continue;
     var d2 = cardDataOf(c2);
+    // 「只记录带图的卡」这条设置，整库对账的时候也得守 —— 不然用户关掉它，
+    // 一开记录页又被整库角色补回来，开关等于白设。
+    if (cfg.recordOnlyWithImages !== false && !cardLooksImageful(d2)) continue;
     var name2 = d2.name || c2.name || '未命名';
     var hasFull = !!(d2.first_mes || d2.description);
     var fpFull2 = hasFull ? fpFullOf(name2, d2.first_mes || '', d2.description || '') : '';
@@ -5692,6 +5818,7 @@ function importRecs(obj, mode) {
 function clearRecs() {
   DB = emptyDB();
   saveDB();
+  flushDBNow();   // 清空这种一次性动作别留在 400ms 防抖里，否则马上刷新会「复活」
 }
 
 // ------------------------------- 界面 -------------------------------------
@@ -5852,8 +5979,21 @@ function bindRailScroll() {
     if (!s || s.__chRailBound) return;
     s.__chRailBound = true;
     s.addEventListener('scroll', function () {
-      if (RAIL.target === s) updateRailThumb();
+      if (RAIL.target !== s) return;
+      updateRailThumb();
+      // 内容高度变了（翻页 / 缩略图撑开 / 换来源）时轨道要重新量，
+      // 不然只挪棒子会出现「条的位置和列表对不上」。
+      if (s.__chRailH !== s.scrollHeight) { s.__chRailH = s.scrollHeight; positionRail(); }
     }, { passive: true });
+    // 容器尺寸变化（转屏 / 宿主改布局）也跟着重排，代替原来那句 900ms 轮询
+    if (typeof ResizeObserver === 'function' && !s.__chRailRO) {
+      try {
+        s.__chRailRO = new ResizeObserver(function () {
+          if (UI.open && RAIL.target === s) positionRail();
+        });
+        s.__chRailRO.observe(s);
+      } catch (e) { /* ignore */ }
+    }
   });
 }
 
@@ -5891,7 +6031,7 @@ function askConfirm(opts) {
   if (document.querySelector('.ch-mask')) return Promise.resolve(false);
   return new Promise(function (resolve) {
     var mask = document.createElement('div');
-    mask.className = 'ch-mask';
+    mask.className = 'ch-mask' + (opts.danger === true ? ' ch-mask-danger' : '');
     mask.innerHTML = ''
       + '<div class="ch-dialog" role="dialog" aria-modal="true">'
       + '  <div class="ch-dialog-title">' + esc(opts.title || '确认') + '</div>'
@@ -5910,8 +6050,10 @@ function askConfirm(opts) {
       resolve(v);
     }
     function onKey(e) {
-      if (e.key === 'Escape') close(false);
-      if (e.key === 'Enter') close(true);
+      if (e.key === 'Escape') { close(false); return; }
+      // 危险操作（清空图片 / 删记录 / 删旧版重装）不绑回车：这个弹层是复用的，
+      // 焦点在哪儿都可能误触一次回车，而代价是不可逆的。
+      if (e.key === 'Enter' && opts.danger !== true) close(true);
     }
     mask.addEventListener('click', function (e) {
       if (e.target === mask) { close(false); return; }
@@ -6063,6 +6205,7 @@ var BROWSE_HTML = [
   '      <div class="ch-field ch-field-inline"><label>没有内置魔法棒时，显示自带的左下角小按钮</label><input type="checkbox" id="ch-c-showWand" /></div>',
   '      <div class="ch-field ch-field-inline"><label>显示图库小窗（替代原来的悬浮球）</label><input type="checkbox" id="ch-c-showMini" /></div>',
   '      <div class="ch-field"><label>图片库子目录（user/images 下）</label><input id="ch-c-imgDir" placeholder="card-harbor" /></div>',
+  '      <div class="ch-field ch-field-inline"><label>调试模式（把导卡 / 删图等写操作挂到 window.__cardHarborDev）</label><input type="checkbox" id="ch-c-debug" /></div>',
   '      <div class="ch-hint" id="ch-cfginfo"></div>',
   '      <div class="ch-row"><button class="ch-btn" id="ch-save">保存设置</button></div>',
   '    </section>',
@@ -6396,10 +6539,14 @@ function scheduleSphereVisibility() {
 }
 function installChatOnlyGuard() {
   if (CHAT_ONLY_INTERVAL) return;
+  // keydown 不再参与判断：聊天里打字是最高频的事件，每次按键都跑一遍
+  // getComputedStyle + #chat/#sheld 的 getBoundingClientRect 纯属浪费布局。
+  // 面板开合都是点击触发的，pointerdown / click 捕获足够；轮询只做兜底，从 600ms 放到 2.5s。
   CHAT_ONLY_INTERVAL = setInterval(function () {
+    if (document.hidden) return;
     if (document.getElementById('ch-sphere')) syncSphereVisibility();
-  }, 600);
-  ['pointerdown', 'click', 'keydown'].forEach(function (evt) {
+  }, 2500);
+  ['pointerdown', 'click'].forEach(function (evt) {
     document.addEventListener(evt, scheduleSphereVisibility, true);
   });
 }
@@ -7356,7 +7503,7 @@ async function doImportById() {
 async function importerOne(it) {
   if (IMP.running) {
     var k1 = itemKey(it);
-    if (!IMP.queued[k1]) { IMP.queued[k1] = 1; IMP.queue.push(it); saveJob(IMP.queue); flash('已加入队列：《' + esc(it.name) + '》', 2600, 'info'); }
+    if (!IMP.queued[k1]) { IMP.queued[k1] = 1; IMP.queue.push(it); saveJob(IMP.queue); flash('已加入队列：《' + it.name + '》', 2600, 'info'); }
     else flash('这张卡已经在队列里了', 2200, 'info');
     syncImportBtn();
     return;
@@ -8328,7 +8475,7 @@ async function openGalleryDialog(rec) {
   dlg.appendChild(el('div', 'ch-dialog-title', '《' + title + '》的图片' + (imgs.length ? (' · ' + imgs.length + ' 张') : '')));
   dlg.appendChild(el('div', 'ch-dialog-tip', imgs.length
     ? ('正文里的立绘 / CG / 面板图。点图片看大图，点「复制」拿地址。' +
-       (media.imgLocalized ? ('已存到本地图片库 user/images/' + media.imgDir + '/（共 ' + media.imgLocalized + ' 张）。') : '') +
+       (media.imgLocalized ? ('已存到本地图片库 user/images/' + (media.imgDir || imgLibDir()) + '/（共 ' + media.imgLocalized + ' 张）。') : '') +
        (inline ? ('另有 ' + inline + ' 张内嵌图（data URI，跟着正文走，不在这个列表里）。') : ''))
     : ('这张卡没有记录到可单独查看的正文图' +
        (inline ? ('，只有 ' + inline + ' 张内嵌在正文里的图。') : '。') +
@@ -8480,14 +8627,41 @@ async function deleteLibImage(u) {
   var s = String(u || '');
   var m = s.match(/user\/images\/(.+)$/);
   if (!m) return false;
+  var ctrl = null, timer = null;
   try {
-    var r = await fetch('/api/images/delete', {
+    var init = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: 'user/images/' + m[1] })
-    });
+    };
+    if (typeof AbortController === 'function') {
+      ctrl = new AbortController();
+      init.signal = ctrl.signal;
+      timer = setTimeout(function () { try { ctrl.abort(); } catch (e) { /* ignore */ } }, 15000);
+    }
+    var r = await fetch('/api/images/delete', init);
     return !!r.ok;
-  } catch (e) { return false; }
+  } catch (e) {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// 图被删掉后，对应的静帧缩略图（内存 + IndexedDB）也要一起清，
+// 否则 card-harbor-thumbs 只增不减，换个同名地址还会读到旧图。
+function dropThumb(key) {
+  key = String(key || '');
+  if (!key) return;
+  delete THUMB_MEM[key];
+  delete THUMB_FAIL[key];
+  thumbOpenDB().then(function (db) {
+    if (!db) return;
+    try {
+      var tx = db.transaction('t', 'readwrite');
+      tx.objectStore('t').delete(key);
+    } catch (e) { /* ignore */ }
+  }).catch(function () { /* ignore */ });
 }
 
 // 把被删掉的图从正文里清掉后留下的空壳（空 <img>、空 ![]()、空 url()）擦干净
@@ -8509,7 +8683,8 @@ async function removeCardImages(rec, ch, d, imgs, idxs) {
     title: all ? ('清空这张卡的全部图片（' + imgs.length + ' 张）？') : ('删除选中的 ' + idxs.length + ' 张图片？'),
     detailHtml: '图片会从卡里移除，本地文件也会删掉；正文 / 开场白 / 世界书里引用它们的地方一起清掉。',
     okText: all ? '全部删除' : '删除',
-    cancelText: '算了'
+    cancelText: '算了',
+    danger: true
   });
   if (!ok) return;
   var delIdx = {}, delList = [], keep = [];
@@ -8518,6 +8693,9 @@ async function removeCardImages(rec, ch, d, imgs, idxs) {
   var delN = 0;
   for (var i = 0; i < delList.length; i++) {
     if (await deleteLibImage(delList[i].url)) delN++;
+    // 缩略图跟着一起清（内存 + IndexedDB），否则缓存只增不减
+    if (delList[i].url) dropThumb(delList[i].url);
+    if (delList[i].src && delList[i].src !== delList[i].url) dropThumb(delList[i].src);
   }
   var map = Object.create(null);
   delList.forEach(function (im) { if (im.url) map[im.url] = ''; if (im.src) map[im.src] = ''; });
@@ -8540,11 +8718,11 @@ async function removeCardImages(rec, ch, d, imgs, idxs) {
     exts.missai = Object.assign({}, exts.missai || {}, meta);
     var vals = {
       name: d.name, creator: d.creator, character_version: d.character_version,
-      tags: (d.tags || []).join(', '), creator_notes: d.creator_notes,
+      tags: (d.tags || []).slice(), creator_notes: d.creator_notes,
       description: d.description, personality: d.personality, scenario: d.scenario,
       first_mes: d.first_mes, mes_example: d.mes_example, system_prompt: d.system_prompt,
       post_history_instructions: d.post_history_instructions,
-      alternate_greetings: asArray(d.alternate_greetings).join('\n'),
+      alternate_greetings: asArray(d.alternate_greetings),
       note: rec.note || '', extensions: d.extensions
     };
     try {
@@ -8690,7 +8868,7 @@ async function redownloadMissing(rec, mask, btn) {
   var map = Object.create(null);
   var ok = 0, fail = 0, done = 0;
   // 先清掉下载缓存里那些失败留下的空壳，避免复查还走旧结果
-  miss.forEach(function (x) { delete IMG_DL_CACHE[x.src || x.url]; });
+  miss.forEach(function (x) { imgCacheDel(x.src || x.url); });
   showProgress(0, miss.length, '复查缺图 0 / ' + miss.length);
   var cursor = 0;
   async function worker() {
@@ -8701,7 +8879,7 @@ async function redownloadMissing(rec, mask, btn) {
       var dl = await downloadImageBytes(url, { tries: 4 });
       if (!dl) { fail++; done++; showProgress(done, miss.length, '复查缺图 ' + done + ' / ' + miss.length); continue; }
       var fmt = imgExtOf(url, dl.type);
-      var name = libFileName(cid, imgs.indexOf(im) + 1, fmt);
+      var name = libFileName(url, imgs.indexOf(im) + 1);
       var saved = await saveImageToLib(dl.b64, fmt, name);
       if (!saved.ok) saved = await saveImageToLib(dl.b64, fmt, name + '_' + String(Date.now()).slice(-5));
       if (!saved.ok) { fail++; im.localFailed = true; done++; showProgress(done, miss.length, '复查缺图 ' + done + ' / ' + miss.length); continue; }
@@ -8739,11 +8917,11 @@ async function redownloadMissing(rec, mask, btn) {
   exts.missai = Object.assign({}, exts.missai || {}, meta);
   var vals = {
     name: d.name, creator: d.creator, character_version: d.character_version,
-    tags: (d.tags || []).join(', '), creator_notes: d.creator_notes,
+    tags: (d.tags || []).slice(), creator_notes: d.creator_notes,
     description: d.description, personality: d.personality, scenario: d.scenario,
     first_mes: d.first_mes, mes_example: d.mes_example, system_prompt: d.system_prompt,
     post_history_instructions: d.post_history_instructions,
-    alternate_greetings: asArray(d.alternate_greetings).join('\n'),
+    alternate_greetings: asArray(d.alternate_greetings),
     note: rec.note || '', extensions: d.extensions
   };
   try {
@@ -8876,13 +9054,78 @@ async function editRecDialog(rec) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// 写回角色卡：所有「改卡」都从这里走，所以两条坑必须在这里堵住。
+//
+// 坑一：/api/characters/edit 在宿主里会重新编码头像，APNG / GIF 的多帧会被压成单帧。
+//   updateExisting() 早就绕开了它（见那里的 __apng 判断），但删图 / 补存图片 / 改字段
+//   都是走 saveRecEdit 的，之前没做同样的规避 —— 删一张图，动图头像就退化成首帧。
+//   现在先探一下头像是不是动图：是就删卡（聊天保留）+ PNG 内嵌 chunk 级重写。
+//
+// 坑二：alternate_greetings / tags 由程序传入时是数组，走 textarea 那条「按行 / 按逗号拆」
+//   会把一段多行开场白切成好几条。所以 saveRecEdit 同时接受数组形态，程序调用一律传数组。
+// ---------------------------------------------------------------------------
+var AV_ANIM_CACHE = Object.create(null);
+
+async function avatarIsAnimated(avatar) {
+  var key = String(avatar || '');
+  if (!key) return false;
+  if (AV_ANIM_CACHE[key] !== undefined) return AV_ANIM_CACHE[key];
+  var animated = false;
+  try {
+    var res = await fetch('/characters/' + encodeURIComponent(key), { cache: 'force-cache' });
+    if (res && res.ok) {
+      var buf = await res.arrayBuffer();
+      animated = isAnimatedPng(buf) || /^image\/(gif|webp|avif)/i.test(String(imageMime(buf) || ''));
+    }
+  } catch (e) { /* 读不到头就当静态，别拦着保存 */ }
+  AV_ANIM_CACHE[key] = animated;
+  return animated;
+}
+
+// 用原头像字节把卡重写一遍：PNG 内嵌卡只替换 chara / ccv3 块，头像的帧数据一个字节都不动。
+// 先删后写是为了落到同一个文件名（聊天记录按文件名挂），删的时候 keepChats=true。
+async function writeCardKeepAnimation(rec, card, ch) {
+  var avName = String((ch && ch.avatar) || rec.avatar || '');
+  var res = await fetch('/characters/' + encodeURIComponent(avName), { cache: 'no-store' });
+  if (!res || !res.ok) throw new Error('读不到原头像文件，没法保留动图');
+  var buf = await res.arrayBuffer();
+  var blob = bufToBlob(buf, 'image/png');
+  blob.__apng = blob;
+  try { await deleteCharacter(avName, true); } catch (e) { warn('写回前删旧卡失败，继续尝试覆盖', e); }
+  invalidateLibrary();
+  unregisterCharCache(avName, card);
+  var av = null;
+  try {
+    av = normalizeAvatar(await importPngFallback(card, blob, blob));
+  } catch (eImp) {
+    // 动图路径没走通：退回静态首帧把卡建回来，至少别把用户的卡弄丢
+    warn('动图写回失败，退回静态首帧重建', eImp);
+    try {
+      var staticPng = await ensureAvatarPng(blob);
+      av = normalizeAvatar(await createCharacter(card, staticPng));
+    } catch (e2) { av = null; }
+  }
+  if (!av) av = await resolveAvatarByName(card.data.name);
+  if (!av) throw new Error('头像写回失败，卡可能没建回来，请重新导入一次');
+  registerCharCache(av, card);
+  try { await syncCtxChar(av, card); } catch (e) { /* ignore */ }
+  try { await dedupeSameNameCards(card, av); } catch (e) { /* 同名副本清不掉不影响结果 */ }
+  return av;
+}
+
 async function saveRecEdit(rec, ch, vals) {
   var name = String(vals.name || '').trim();
   if (!name) throw new Error('名称不能为空');
-  var tags = String(vals.tags || '').split(/[,，、]+/).map(function (t) { return t.trim(); }).filter(Boolean);
+  // 数组 = 程序内部传的结构化值，直接采用；字符串 = 编辑弹层的输入，才需要拆
+  var tags = Array.isArray(vals.tags)
+    ? vals.tags.map(function (t) { return String(t).trim(); }).filter(Boolean)
+    : String(vals.tags || '').split(/[,，、]+/).map(function (t) { return t.trim(); }).filter(Boolean);
   var description = String(vals.description || '');
   var creator = String(vals.creator || '').trim();
-  var alts = String(vals.alternate_greetings || '').split('\n').map(function (s) { return s.replace(/\r$/, ''); }).filter(function (s, i, a) { return s.length || (i < a.length - 1); });
+  var alts = Array.isArray(vals.alternate_greetings)
+    ? vals.alternate_greetings.map(function (s) { return String(s).replace(/\r$/, ''); })
+    : String(vals.alternate_greetings || '').split('\n').map(function (s) { return s.replace(/\r$/, ''); }).filter(function (s, i, a) { return s.length || (i < a.length - 1); });
 
   if (ch) {
     var base = Object.assign({}, cardDataOf(ch));
@@ -8906,7 +9149,13 @@ async function saveRecEdit(rec, ch, vals) {
     if (vals.extensions && typeof vals.extensions === 'object') base.extensions = vals.extensions;
 
     var card = { name: name, avatar: ch.avatar, data: base };
-    await editCharacter(card, null, ch.avatar, ch);
+    var animatedAvatar = await avatarIsAnimated(ch.avatar);
+    if (animatedAvatar) {
+      var newAv = await writeCardKeepAnimation(rec, card, ch);
+      if (newAv) rec.avatar = newAv;
+    } else {
+      await editCharacter(card, null, ch.avatar, ch);
+    }
     invalidateLibrary();
     try { await refreshCharacterList(); } catch (e) { /* ignore */ }
     // 有的宿主在改名时会连 png 一起改名：从宿主已加载的列表里按名字找回这张卡，
@@ -9315,7 +9564,16 @@ function doImportFile() {
   reader.readAsText(file);
 }
 
-function doClear() {
+async function doClear() {
+  var n = allRecs().length;
+  var yes = await askConfirm({
+    title: '清空全部导入记录？',
+    detailHtml: '会删掉 ' + n + ' 条导入台账（含收藏、备注、图片清单与来源绑定），角色卡本身和聊天记录不动。可以在清空前先「导出记录」留一份。',
+    okText: '清空记录',
+    cancelText: '算了',
+    danger: true
+  });
+  if (!yes) return;
   clearRecs();
   flash('记录已清空（角色卡本身没有动）');
   renderRecs();
@@ -9342,6 +9600,7 @@ function fillSettings() {
   set('ch-c-avatarMax', cfg.avatarMax);
   setChk('ch-c-localizeImages', cfg.localizeImages !== false);
   setChk('ch-c-recordOnlyWithImages', cfg.recordOnlyWithImages !== false);
+  setChk('ch-c-debug', String(cfg.debug) === '1');
   setChk('ch-c-staticThumbs', cfg.staticThumbs !== false);
   setChk('ch-c-showWand', cfg.showWand === true);
   setChk('ch-c-wandDirect', cfg.wandDirect !== false);
@@ -9377,6 +9636,7 @@ function doSaveSettings() {
   cfg.avatarMax = clamp(val('ch-c-avatarMax'), 256, 2048);
   cfg.localizeImages = chk('ch-c-localizeImages');
   cfg.recordOnlyWithImages = chk('ch-c-recordOnlyWithImages');
+  cfg.debug = chk('ch-c-debug') ? '1' : '';
   cfg.staticThumbs = chk('ch-c-staticThumbs');
   cfg.showWand = chk('ch-c-showWand');
   cfg.wandDirect = chk('ch-c-wandDirect');
@@ -9385,6 +9645,7 @@ function doSaveSettings() {
   cfg.imgDir = String(val('ch-c-imgDir') || 'card-harbor').replace(/[\\\/:*?"<>|]/g, '').replace(/\.{2,}/g, '').trim().slice(0, 64) || 'card-harbor';
   saveSettings();
   fillSettings();
+  exposeDevHooks();
   try {
     var wEl = $('ch-wand');
     if (wEl) wEl.hidden = !!hostWandEl() || cfg.showWand === false;
@@ -9442,6 +9703,11 @@ function extSelfName() {
   return m ? decodeURIComponent(m[1]) : 'card-harbor';
 }
 
+function extDirUrl() {
+  var m = String(SELF_SRC || '').match(/^.*\/extensions\/[^\/]+\//);
+  return m ? m[0] : '';
+}
+
 // 删除旧目录：404 视为“本来就没有”，继续装；其它错误才算失败
 async function deleteExt(selfName) {
   var names = [selfName, 'card-harbor'];
@@ -9458,6 +9724,34 @@ async function deleteExt(selfName) {
 
 function reloadSoon(ms) {
   setTimeout(function () { try { location.reload(); } catch (e) { /* ignore */ } }, ms || 800);
+}
+
+// 安装：git → zip，各给两轮机会，中间退避。
+// 宿主刚删完目录时经常要缓一下才认，一次失败就放弃代价太大（扩展已经没了）。
+async function installWithRetry(say) {
+  var attempts = [
+    { url: EXT_REPO, branch: 'main', wait: 0 },
+    { url: EXT_REPO, branch: 'main', wait: 1000 },
+    { url: EXT_REPO + '/archive/refs/heads/main.zip', wait: 1200 },
+    { url: EXT_REPO + '/archive/refs/heads/main.zip', wait: 2500 }
+  ];
+  var last = { ok: false, status: 0, text: '' };
+  for (var i = 0; i < attempts.length; i++) {
+    var a = attempts[i];
+    if (a.wait) {
+      if (say) say(i < 2 ? '正在重试安装（git）…' : 'git 装不上，改用 zip 包…');
+      await new Promise(function (r) { setTimeout(r, a.wait); });
+    }
+    var body = { url: a.url, global: false };
+    if (a.branch) body.branch = a.branch;
+    last = await extApi('/api/extensions/install', body);
+    if (!last.ok && last.status === 403) {
+      body.global = true;
+      last = await extApi('/api/extensions/install', body);
+    }
+    if (last.ok) return last;
+  }
+  return last;
 }
 
 async function runSelfUpdate() {
@@ -9505,7 +9799,8 @@ async function runSelfUpdate() {
       title: '自动删旧版并重装？',
       detailHtml: '当前 v' + VERSION + '，远端 v' + remoteVer + '。会把扩展目录删掉再重新装一次（导入台账和聊天记录存在浏览器 / 酒馆本地，不会丢）。',
       okText: '删旧装新',
-      cancelText: '取消'
+      cancelText: '取消',
+      danger: true
     });
     if (!yes) { say2('已取消'); return; }
 
@@ -9516,24 +9811,14 @@ async function runSelfUpdate() {
       return;
     }
 
+    // 删完再装，装不回来就只剩空目录 —— 所以这里多给几次机会、逐次退避，
+    // 全都失败时把「怎么手动装回来」写清楚，而不是只说一句旧目录已删除。
     say2('正在安装最新版…');
-    var inst = await extApi('/api/extensions/install', { url: EXT_REPO, global: false, branch: 'main' });
-    if (!inst.ok && inst.status === 403) inst = await extApi('/api/extensions/install', { url: EXT_REPO, global: true, branch: 'main' });
+    var inst = await installWithRetry(say2);
     if (!inst.ok) {
-      // 刚删完目录，宿主偶尔要缓一下才认，等 1.2s 再试一次
-      await new Promise(function (r) { setTimeout(r, 1200); });
-      say2('正在重试安装…');
-      inst = await extApi('/api/extensions/install', { url: EXT_REPO, global: false, branch: 'main' });
-      if (!inst.ok && inst.status === 403) inst = await extApi('/api/extensions/install', { url: EXT_REPO, global: true, branch: 'main' });
-    }
-    if (!inst.ok) {
-      // 最后兜底：直接装仓库打好的 zip 包
-      say2('git 安装失败，改用 zip 包…');
-      inst = await extApi('/api/extensions/install', { url: EXT_REPO + '/archive/refs/heads/main.zip', global: false });
-      if (!inst.ok && inst.status === 403) inst = await extApi('/api/extensions/install', { url: EXT_REPO + '/archive/refs/heads/main.zip', global: true });
-    }
-    if (!inst.ok) {
-      say2('安装失败：' + (inst.text || inst.error || ('HTTP ' + inst.status)) + '　旧目录已删除，请去扩展管理器手动装一次。', true);
+      say2('安装失败：' + (inst.text || inst.error || ('HTTP ' + inst.status))
+        + '　旧目录已删除。请到「扩展 → 安装扩展」里粘贴 ' + EXT_REPO + ' 重新安装一次，'
+        + '或点此按钮再试一遍。', true);
       return;
     }
     say2('安装完成，正在刷新页面…');
@@ -9570,6 +9855,7 @@ function mountSettingsEntry() {
 
 function boot() {
   ensureSettings();
+  exposeDevHooks();
   // 读一次安装目录，图库页才能显示磁盘路径（拿不到就只显示酒馆内路径）
   resolveHostDirs().catch(function () {});
   buildUI();
@@ -9577,19 +9863,21 @@ function boot() {
   log('已加载 v' + VERSION + '，记录 ' + recCount() + ' 条');
   // 挂上酒馆的角色事件：删卡 / 改名 / 复制 / 编辑 / 列表刷新后，扩展记录跟着变
   if (!bindStEvents()) setTimeout(function () { bindStEvents(); }, 2600);
-  // 列表加载 / 翻页后高度会变：常驻轻量校一次，左侧滑动条的轨道和棒子始终贴合
-  setInterval(function () { if (UI.open) positionRail(); }, 900);
-  // 兜底：宿主没发事件（或事件名对不上）时，每 20 秒比对一次原生头像集合，变了就对账
+  // 列表加载 / 翻页后高度会变：滑动条改由 scroll + ResizeObserver 驱动（见 bindRailScroll），
+  // 这里不再用 900ms 轮询去量布局。
+  // 兜底：宿主没发事件（或事件名对不上）时，每分钟比对一次原生头像集合，变了就对账。
+  // 原来 20 秒一次、每次遍历全部角色拼签名字符串，纯粹是白烧 CPU。
   var NATIVE_SIG = '';
   setInterval(function () {
     try {
+      if (document.hidden) return;
       var chN = charsFromCtx();
       if (!chN.length) return;
       var sig = chN.length + '#' + chN.map(function (c) { return String((c && c.avatar) || ''); }).join(',');
       if (!NATIVE_SIG) { NATIVE_SIG = sig; return; }
       if (sig !== NATIVE_SIG) { NATIVE_SIG = sig; scheduleLibrarySync(700); }
     } catch (e) { /* ignore */ }
-  }, 20000);
+  }, 60000);
   // 界面先用 localStorage 里的旧副本秒开，再异步切到 IndexedDB（有更新的数据会自动重渲染）
   initDB().then(function () {
     // 打开就顺手补一次：老记录里挂着空 avatar 的，直接用现成角色列表对回来
@@ -9599,6 +9887,42 @@ function boot() {
   setTimeout(function () { healEmptyAvatars().catch(function () {}); }, 1000);
   // 上次批量导入没跑完（中途退出/被杀）：自动接着导剩下的
   setTimeout(function () { resumeJob().catch(function () {}); }, 3600);
+  // 版本号在 manifest / 代码 / README 三处手写，加载时对一眼：
+  // 对不上只 warn 不拦，方便发现「发版忘了同步」。
+  try {
+    var mu = (extDirUrl() || '') + 'manifest.json?t=' + Date.now();
+    fetch(mu, { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (m) {
+      if (m && m.version && String(m.version) !== String(VERSION)) {
+        warn('manifest.json 版本 ' + m.version + ' 与代码内 VERSION ' + VERSION + ' 不一致');
+      }
+    }).catch(function () { /* 读不到就算了 */ });
+  } catch (e) { /* ignore */ }
+}
+
+// 写操作钩子：按当前 cfg.debug 决定挂不挂。模块加载时 cfg 还是 null，
+// 所以要在 ensureSettings() 之后（boot）和保存设置时各调一次。
+function exposeDevHooks() {
+  try {
+    if (String(cfg && cfg.debug) !== '1') {
+      try { delete window.__cardHarborDev; } catch (e0) { window.__cardHarborDev = undefined; }
+      return false;
+    }
+    window.__cardHarborDev = {
+      importOne: importOne,
+      importOneJson: importOneJson,
+      importJsonCards: importJsonCards,
+      localizeExistingCard: localizeExistingCard,
+      localizeCardImages: localizeCardImages,
+      removeCardImages: removeCardImages,
+      deleteLibImage: deleteLibImage,
+      rebuildRecsFromCards: rebuildRecsFromCards,
+      saveRecEdit: saveRecEdit
+    };
+    log('调试模式已开启：写操作钩子在 window.__cardHarborDev');
+    return true;
+  } catch (e) {
+    return false;
+  }
 }
 
 if (document.readyState === 'loading') {
@@ -9608,117 +9932,54 @@ if (document.readyState === 'loading') {
 }
 
 // 调试钩子：控制台 / CDP 里可以单独验证图片抽取和映射，不用真导一张卡。
-// 只暴露只读能力，导卡 / 写卡 / 删记录都不放出来。
+// 只读能力常驻；导卡 / 写卡 / 删图这类有副作用的，收进 __cardHarborDev，
+// 并且只在设置里 debug 打开时挂出去 —— 同页脚本（别的扩展、被粘贴进来的卡片渲染器）
+// 不该随手就能触发「导入一张卡」或「删掉某张卡的全部图片」。
 try {
-  window.__cardHarborInternals = { buildCardForItem: buildCardForItem, mapMissai: mapMissai, cardImageList: cardImageList, localizeExistingCard: localizeExistingCard, localizeCardImages: localizeCardImages, fetchCharacterFull: fetchCharacterFull, cardDataOf: cardDataOf,
+  window.__cardHarborInternals = {
     version: VERSION,
-    popCards: popCards,
-    togglePop: togglePop,
-    renderPop: renderPop,
-    removeCardImages: removeCardImages,
-    deleteLibImage: deleteLibImage,
-    hydrateLibCounts: hydrateLibCounts,
     mapVersion: MAP_VERSION,
-    extractImages: extractImages,
-    countInlineImages: countInlineImages,
-    imageBlock: imageBlock,
     mapMissai: mapMissai,
-    htmlToText: htmlToText,
-    jsonToCard: jsonToCard,
-    importJsonCards: importJsonCards,
-    importOneJson: importOneJson,
     mapSoulai: mapSoulai,
     mapChub: mapChub,
     mapMeimo: mapMeimo,
+    buildCardForItem: buildCardForItem,
+    jsonToCard: jsonToCard,
+    cardImageList: cardImageList,
+    extractImages: extractImages,
+    countInlineImages: countInlineImages,
+    imageBlock: imageBlock,
+    htmlToText: htmlToText,
+    swapUrls: swapUrls,
+    swapUrlsFuzzy: swapUrlsFuzzy,
+    cardDataOf: cardDataOf,
+    fetchCharacterFull: fetchCharacterFull,
+    fetchBytesOnce: fetchBytesOnce,
+    downloadImageBytes: downloadImageBytes,
+    thumbOf: thumbOf,
+    paintThumb: paintThumb,
+    hydrateLibCounts: hydrateLibCounts,
+    imgLibWebDir: imgLibWebDir,
+    imgLibDiskPath: imgLibDiskPath,
+    getRecs: allRecs,
     meimoSite: meimo,
     chubSite: chub,
     missaiSite: missai,
     UI: UI,
     loadPage: loadPage,
-    importOne: importOne,
+    popCards: popCards,
+    togglePop: togglePop,
+    renderPop: renderPop,
+    refreshMini: refreshMini,
     openGalleryDialog: openGalleryDialog,
     openViewer: openViewer,
     showGalleryBig: showGalleryBig,
-    swapUrls: swapUrls,
-    swapUrlsFuzzy: swapUrlsFuzzy,
-    downloadImageBytes: downloadImageBytes,
-    thumbOf: thumbOf,
-    paintThumb: paintThumb,
-    refreshMini: refreshMini,
-    rebuildRecsFromCards: rebuildRecsFromCards,
-    fetchCharacterFull: fetchCharacterFull,
-    cardDataOf: cardDataOf,
-    getRecs: allRecs,
-    imgLibWebDir: imgLibWebDir,
-    imgLibDiskPath: imgLibDiskPath,
     toggleDrawer: toggleDrawer,
     switchTab: switchTab,
     renderLib: renderLib
   };
+  if (String(cfg && cfg.debug) === '1') exposeDevHooks();
 } catch (e) { /* ignore */ }
 
 // 手机端：抽屉打开时锁住背景滚动（见 style.css 的 .ch-drawer.open）
 })();
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

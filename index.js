@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.8.7';
+var VERSION = '1.9.1';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次改了正文图片的处理（抽出地址、留 Markdown、写进 gallery），
 // 所以 1.6.3 只让蜜丝来源的卡按新规则重写一遍。
@@ -27,6 +27,7 @@ var MAP_VERSION = {
   soulai: '1.5.0',
   chub: '1.5.0',
   meimo: '1.7.8',
+  risu: '1.9.0',
   file: '1.7.3'
 };
 var DB_KEY = 'card-harbor.db.v1';
@@ -37,6 +38,8 @@ var DEFAULTS = {
   soulaiHost: 'gre.iggyj.com',
   soulaiToken: '',
   chubHost: 'gateway.chub.ai',
+  risuHost: 'realm.risuai.net',
+  risuToken: '',
   meimoHost: 'meimoai15.com',
   meimoCategories: [],
   transport: 'auto',
@@ -187,7 +190,7 @@ function ensureSettings() {
     .indexOf(String(saved.recSort)) < 0) saved.recSort = 'updated';
   if (['auto', 'tauri', 'host', 'direct', 'relay'].indexOf(saved.transport) < 0) saved.transport = 'auto';
   if (['inplace', 'copy'].indexOf(saved.updateMode) < 0) saved.updateMode = 'inplace';
-  if (['missai', 'soulai', 'chub', 'meimo'].indexOf(saved.source) < 0) saved.source = 'missai';
+  if (['missai', 'soulai', 'chub', 'meimo', 'risu'].indexOf(saved.source) < 0) saved.source = 'missai';
   // 图片库子目录：只留安全字符，避免 ch_name 带 / 或 .. 写到别的地方
   saved.localizeImages = saved.localizeImages !== false;
   saved.imgDir = String(saved.imgDir === undefined || saved.imgDir === null ? 'card-harbor' : saved.imgDir)
@@ -436,6 +439,7 @@ function siteIdOfCard(d, avatar) {
   if (exts.chub && exts.chub.id) return { site: 'chub', id: String(exts.chub.id) };
   if (exts.soulai && exts.soulai.id) return { site: 'soulai', id: String(exts.soulai.id) };
   if (exts.meimo && exts.meimo.id) return { site: 'meimo', id: String(exts.meimo.id) };
+  if (exts.risu && exts.risu.id) return { site: 'risu', id: String(exts.risu.id) };
   if (avatar) return { site: 'lib', id: String(avatar) };
   return null;
 }
@@ -1285,6 +1289,61 @@ var chub = {
   }
 };
 
+// ---------------------------- 站点：RisuRealm ------------------------------
+// realm.risuai.net 是 RisuAI 的公开角色库，卡片本身就是酒馆同格式（V2 / V3）。
+// 官方只文档化了一个下载端点（/help/api），并明确写了「不允许调用未文档化接口」，
+// 所以这里不做列表抓取、不猜它的站内搜索接口：浏览页没有列表，
+// 改为「粘 realm.risuai.net/character/<ID> 链接或直接填 ID」导入。
+//   GET /api/v1/download/json-v2/<uuid>?cors=true&access_token=guest  → 标准 V2 卡
+//   GET /api/v1/download/png-v2/<uuid>?cors=true&access_token=guest   → 带 chara/ccv3 的 PNG（头像）
+// cors=true 是它自己提供的开关，打开后浏览器直连就能读，不需要中继。
+// non_commercial=true 让「非商用 + 限制 API」的卡也能下（本扩展非商用）。
+var risu = {
+  id: 'risu',
+  label: 'RisuRealm',
+  hosts: ['realm.risuai.net'],
+  kinds: [{ id: 'link', label: '按链接导入' }],
+  _cache: {},
+  host: function () {
+    return String(cfg.risuHost || 'realm.risuai.net').replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  },
+  base: function () { return 'https://' + this.host(); },
+  headers: function () {
+    return { 'Accept': 'application/json, text/plain, */*' };
+  },
+  api: function (format, id) {
+    var tok = String(cfg.risuToken || '').trim() || 'guest';
+    return this.base() + '/api/v1/download/' + format + '/' + encodeURIComponent(id) +
+      '?cors=true&non_commercial=true&access_token=' + encodeURIComponent(tok);
+  },
+  pngUrl: function (id) { return this.api('png-v2', id); },
+  list: async function () {
+    return {
+      ok: true, total: 0, hasMore: false, items: [],
+      note: 'RisuRealm 只开放了下载接口、没有可翻页的列表。把 realm.risuai.net/character/<ID> 的链接或 ID 粘到下面「按链接导入」，回车就导。'
+    };
+  },
+  detail: async function (item) {
+    var id = String((item && item.id) || '').trim();
+    if (!id) throw new Error('缺少卡片 ID');
+    var hit = this._cache[id];
+    if (hit && (Date.now() - hit.at) < 60000) return hit.card;
+    var r = await getJson(this.api('json-v2', id), this.headers());
+    if (!r.ok) {
+      if (/404/.test(String(r.error))) throw new Error('RisuRealm 上没有这个 ID（可能已删除或链接不对）');
+      if (/403/.test(String(r.error))) throw new Error('这张卡不允许下载（作者关闭了导出）');
+      throw new Error('取卡失败：' + r.error);
+    }
+    var d = r.data;
+    if (!d || typeof d !== 'object' || !d.data || typeof d.data !== 'object') {
+      throw new Error('返回的不是标准角色卡（可能是错误的 ID）');
+    }
+    var card = { spec: 'chara_card_v2', spec_version: '2.0', data: d.data };
+    this._cache[id] = { at: Date.now(), card: card };
+    return card;
+  }
+};
+
 // ---------------------------- 站点：妹魔都（Meimodu H5）---------------------
 // 网页版（uni-app）的公开接口，匿名可读、带完整 CORS，不需要登录/签名：
 //   POST /api/role/list          {page,size,categoryId?}   → 每页最多 100 条
@@ -1493,7 +1552,7 @@ var meimo = {
   }
 };
 
-var SITES = { missai: missai, soulai: soulai, chub: chub, meimo: meimo };
+var SITES = { missai: missai, soulai: soulai, chub: chub, meimo: meimo, risu: risu };
 
 function site() {
   return SITES[cfg.source] || missai;
@@ -1890,13 +1949,15 @@ function cardImageList(card, mapped) {
     markAvatar(exts.cardharbor.avatarUrl);
     markAvatar(exts.cardharbor.cover);
   }
-  ['missai', 'soulai', 'chub', 'meimo'].forEach(function (k) {
+  ['missai', 'soulai', 'chub', 'meimo', 'risu'].forEach(function (k) {
     var e = exts[k];
     if (!e) return;
     markAvatar(e.avatarURL);
     markAvatar(e.avatarUrl);
     markAvatar(e.avatar);
     markAvatar(e.roleIcon);
+    // RisuRealm 的头像就是 png-v2 那张整卡，字段名叫 pngUrl
+    markAvatar(e.pngUrl);
   });
 
   function push(url, kind, alt, src, local) {
@@ -3408,6 +3469,100 @@ function mapChub(node) {
       hasBook: !!book,
       avatarUrl: node.avatar_url || '',
       referer: 'https://chub.ai/',
+      warnings: warnings,
+      note: warnings.length ? warnings[0] : ''
+    }
+  };
+}
+
+// ------------------------------- 映射：RisuRealm ----------------------------
+// RisuRealm 下回来的就是标准 V2 卡，字段不需要「翻译」，所以这一层只做四件事：
+//   · 原样保留 card.data.extensions（Risu 的 depth_prompt / regex 等都挂在这里）
+//   · character_book 走和 Chub 同一条转换（两边都是 V2 条目结构）
+//   · 头像用 png-v2：它返回的就是整张卡（带 chara/ccv3 块的 PNG），当头像正合适
+//   · 把来源信息塞进 extensions.risu，更新检测和「打开原站」都靠它
+function mapRisu(raw, item) {
+  var src = (raw && raw.data && typeof raw.data === 'object') ? raw.data : (raw || {});
+  var id = String((item && item.id) || '').trim();
+  var name = String(src.name || '').trim() || '未命名';
+  var desc = String(src.description || '').trim();
+  var first = String(src.first_mes || '').trim();
+  var altsRaw = Array.isArray(src.alternate_greetings) ? src.alternate_greetings : [];
+  var alts = altsRaw.map(function (g) { return String(g || '').trim(); }).filter(Boolean);
+  var mesRaw = src.mes_example;
+  var mes = Array.isArray(mesRaw)
+    ? mesRaw.map(function (x) { return String(x || '').trim(); }).filter(Boolean).join('\n\n')
+    : String(mesRaw || '').trim();
+  var tags = uniqTags((Array.isArray(src.tags) ? src.tags : []).map(function (t) {
+    return String(t && typeof t === 'object' ? (t.name || t.title || t.tag || '') : (t || ''));
+  }), 9999, true);
+
+  var book = null;
+  var cb = src.character_book;
+  if (cfg.withBook && cb && Array.isArray(cb.entries) && cb.entries.length) {
+    book = buildBook(chubBookEntries(cb.entries), name, 'RisuRealm');
+    if (book) {
+      if (cb.name) book.name = String(cb.name).trim();
+      if (cb.description) book.description = String(cb.description).trim();
+    }
+  }
+
+  var warnings = [];
+  if (!desc && !first) warnings.push('卡里既没有正文也没有开场白');
+  if (cb && (!cfg.withBook || !book)) warnings.push('世界书未导入（开关关闭或条目为空）');
+
+  // 先搬原 extensions，再挂自己的：不能反过来，否则会把 Risu 的字段盖掉
+  var ext = {};
+  if (src.extensions && typeof src.extensions === 'object') {
+    Object.keys(src.extensions).forEach(function (k) {
+      if (k !== 'cardharbor') ext[k] = src.extensions[k];
+    });
+  }
+  ext.risu = {
+    id: id,
+    url: 'https://' + risu.host() + '/character/' + encodeURIComponent(id),
+    pngUrl: id ? risu.pngUrl(id) : '',
+    jsonUrl: id ? risu.api('json-v2', id) : '',
+    characterVersion: String(src.character_version || ''),
+    creator: String(src.creator || ''),
+    convertedBy: 'card-harbor ' + VERSION
+  };
+
+  var card = {
+    spec: 'chara_card_v2',
+    spec_version: '2.0',
+    data: {
+      name: name,
+      description: desc,
+      personality: String(src.personality || '').trim(),
+      scenario: String(src.scenario || '').trim(),
+      first_mes: first,
+      mes_example: mes,
+      creator_notes: String(src.creator_notes || '').trim(),
+      system_prompt: String(src.system_prompt || '').trim(),
+      post_history_instructions: String(src.post_history_instructions || '').trim(),
+      alternate_greetings: alts,
+      character_book: book || undefined,
+      tags: tags,
+      creator: String(src.creator || '').trim(),
+      character_version: String(src.character_version || '1'),
+      extensions: ext
+    }
+  };
+  if (!book) delete card.data.character_book;
+
+  return {
+    card: card,
+    meta: {
+      name: name,
+      author: String(src.creator || ''),
+      tags: tags,
+      rev: String(src.character_version || ''),
+      level: 'public',
+      panelFenced: false,
+      hasBook: !!book,
+      avatarUrl: id ? risu.pngUrl(id) : '',
+      referer: 'https://' + risu.host() + '/',
       warnings: warnings,
       note: warnings.length ? warnings[0] : ''
     }
@@ -5264,6 +5419,7 @@ async function buildCardForItem(item) {
   if (item.site === 'missai') mapped = mapMissai(detail);
   else if (item.site === 'chub') mapped = mapChub(detail);
   else if (item.site === 'meimo') mapped = mapMeimo(detail);
+  else if (item.site === 'risu') mapped = mapRisu(detail, item);
   else mapped = mapSoulai(detail.data, detail.level);
   if (!mapped.card.data.name || mapped.card.data.name === '未命名') {
     mapped.card.data.name = item.name || '未命名';
@@ -5315,6 +5471,9 @@ function siteUrlOf(item) {
   }
   if (item.site === 'meimo') {
     return meimoCardUrl(item.id);
+  }
+  if (item.site === 'risu') {
+    return 'https://' + risu.host() + '/character/' + encodeURIComponent(item.id);
   }
   return '';
 }
@@ -6620,7 +6779,11 @@ function otherChMask() {
 
 function askConfirm(opts) {
   opts = opts || {};
-  if (otherChMask()) return Promise.resolve(false);
+  if (otherChMask()) {
+    // 以前这里直接回 false，用户看到的就是「点了没反应」。至少给一句话。
+    flash('先把当前弹窗关掉再操作', 2400, 'warn');
+    return Promise.resolve(false);
+  }
   return new Promise(function (resolve) {
     var mask = document.createElement('div');
     mask.className = 'ch-mask' + (opts.danger === true ? ' ch-mask-danger' : '');
@@ -6702,7 +6865,7 @@ var BROWSE_HTML = [
   '  <div class="ch-body">',
   '    <section class="ch-pane" id="ch-pane-browse">',
   '      <div class="ch-row ch-row-tight">',
-  '        <select id="ch-source"><option value="missai">蜜丝AI</option><option value="soulai">SoulAI</option><option value="chub">Chub.ai</option><option value="meimo">妹魔都</option></select>',
+  '        <select id="ch-source"><option value="missai">蜜丝AI</option><option value="soulai">SoulAI</option><option value="chub">Chub.ai</option><option value="meimo">妹魔都</option><option value="risu">RisuRealm</option></select>',
   '        <select id="ch-kind"></select>',
   '        <select id="ch-browse-pagesize">',
   '          <option value="50">50/页</option>',
@@ -6713,6 +6876,10 @@ var BROWSE_HTML = [
   '      <div class="ch-row ch-row-tight">',
   '        <input id="ch-keyword" type="search" placeholder="搜标题 / 正文 / 标签" />',
   '        <button class="ch-btn ch-btn-mini" id="ch-search">搜索</button>',
+  '      </div>',
+  '      <div class="ch-row ch-row-tight">',
+  '        <input id="ch-idinput" type="search" placeholder="粘角色卡链接 / ID 直接导入（RisuRealm、Chub、妹魔都…）" />',
+  '        <button class="ch-btn ch-btn-mini" id="ch-idbtn">按链接导入</button>',
   '      </div>',
   '      <div class="ch-status" id="ch-browse-status"></div>',
   '      <div class="ch-pager" id="ch-pager-top"></div>',
@@ -6773,6 +6940,8 @@ var BROWSE_HTML = [
   '      <div class="ch-field"><label>SoulAI 域名</label><input id="ch-c-soulaiHost" /></div>',
   '      <div class="ch-field"><label>SoulAI token（可空，填了能拿完整卡）</label><input id="ch-c-soulaiToken" type="password" /></div>',
   '      <div class="ch-field"><label>Chub.ai 网关域名</label><input id="ch-c-chubHost" /></div>',
+  '      <div class="ch-field"><label>RisuRealm 域名</label><input id="ch-c-risuHost" placeholder="realm.risuai.net" /></div>',
+  '      <div class="ch-field"><label>RisuRealm token（可空，默认用官方 guest）</label><input id="ch-c-risuToken" type="password" placeholder="guest" /></div>',
   '      <div class="ch-field"><label>妹魔都 域名（网页版镜像，如 meimoai15.com / meimoai14.com）</label><input id="ch-c-meimoHost" placeholder="meimoai15.com" /></div>',
   '      <div class="ch-field"><label>扩展更新（不用手动删旧版）</label>',
   '        <div class="ch-row"><button class="ch-btn" id="ch-selfupdate">检查并更新到最新版</button></div>',
@@ -7491,6 +7660,13 @@ function buildUI() {
   $('ch-keyword').addEventListener('keydown', function (e) {
     if (e.key === 'Enter') { $('ch-search').click(); }
   });
+  // 按链接 / ID 导入：RisuRealm 没有列表接口，全靠这一行
+  if ($('ch-idbtn')) {
+    $('ch-idbtn').addEventListener('click', function () { doImportById(); });
+    $('ch-idinput').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); doImportById(); }
+    });
+  }
   // 边打边搜：停手 0.7 秒就自动搜，一两个字也立刻出结果
   var kwTimer = null;
   $('ch-keyword').addEventListener('input', function () {
@@ -7882,6 +8058,7 @@ async function loadPage(first, pageNo) {
     UI.total = Number(r.total) || 0;
   }
   UI.hasMore = !!r.hasMore;
+  pruneStaleSelection();
   var via = r.transport ? ('通道：' + r.transport) : '';
   if (searching) {
     var tail = soulaiScan
@@ -7891,6 +8068,8 @@ async function loadPage(first, pageNo) {
   } else {
     setStatus('第 ' + UI.page + ' 页 · 本页 ' + UI.items.length + ' 条' + (r.total ? ('　共 ' + r.total + ' 条') : '') + (via ? ('　' + via) : ''));
   }
+  // 来源自己带话（比如 RisuRealm 没有列表接口）：直接顶掉上面那句「第 1 页 · 0 条」
+  if (r.note) setStatus(r.note, '');
   if (soulaiScan && !added) {
     setStatus('已扫 ' + (UI.searchScan || 0) + ' 条，暂时没命中「' + kw + '」。可以继续「换一批」往下翻。', '');
   }
@@ -7996,6 +8175,23 @@ function badgeFor(it) {
   return null;
 }
 
+// 翻页 / 换搜索词后整页被替换：上一页勾过的卡已经不在 itemMap 里了。
+// 留着这些 key 会让「已选 N 张」变成假的，点导入还提示「卡片已不在列表里」，
+// 用户看到的就是「选不上了 / 导不了」。这里把翻走的那部分勾选清掉。
+function pruneStaleSelection() {
+  var removed = 0;
+  Object.keys(UI.selected || {}).forEach(function (k) {
+    if (!(UI.itemMap || {})[k]) {
+      if (UI.selected[k]) removed++;
+      delete UI.selected[k];
+    }
+  });
+  if (removed) {
+    try { updateSelInfo(); } catch (e) { /* 还没建界面时忽略 */ }
+  }
+  return removed;
+}
+
 function renderBrowseList() {
   var list = $('ch-list');
   if (!list) return;
@@ -8013,6 +8209,9 @@ function renderBrowseList() {
     chk.type = 'checkbox';
     chk.className = 'ch-check';
     chk.checked = !!UI.selected[key];
+    // 勾选框自己的点击不要再冒到整行：整行也会 toggle 一次，
+    // 两次抵消 = 点小方框永远勾不上（用户看到的就是「选不了卡」）。
+    chk.addEventListener('click', function (e) { e.stopPropagation(); });
     chk.addEventListener('change', function () {
       UI.selected[key] = chk.checked;
       applyRowSelection(row, key);
@@ -8053,7 +8252,10 @@ function renderBrowseList() {
     var go = el('button', 'ch-btn ch-btn-mini', '导入');
     go.addEventListener('click', function (e) {
       e.stopPropagation();
-      if (UI.busy) return;
+      if (UI.busy) {
+        flash(IMP.running ? '正在导入：先勾选这张，再点底部「导入选中」，会排进队列' : '还有别的操作在跑，等它结束再点导入', 3200, 'warn');
+        return;
+      }
       importerOne(it);
     });
 
@@ -8080,9 +8282,11 @@ function updateSelInfo() {
   // 导入进行中也不锁按钮：此时点它 = 把新勾选的卡追加进队列
   if (btn) btn.disabled = IMP.running ? false : (!n || UI.busy);
   var all = $('ch-sel-all');
-  if (all) all.disabled = !(UI.items && UI.items.length) || UI.busy;
+  // 批量导入跑着的时候允许继续勾（勾完点「导入选中」会排进队列）；
+  // 只有别的操作（检查更新 / 同步记录）占着 busy 时才锁。
+  if (all) all.disabled = !(UI.items && UI.items.length) || (UI.busy && !IMP.running);
   var none = $('ch-sel-none');
-  if (none) none.disabled = !n || UI.busy;
+  if (none) none.disabled = !n || (UI.busy && !IMP.running);
 }
 
 // 不重绘列表，只把当前勾选状态同步到每一行（全选 / 取消全选后用）
@@ -8164,34 +8368,78 @@ function parseCardId(raw, source) {
     if (m) return m[1];
     return '';
   }
+  if (source === 'risu') {
+    // RisuRealm 的角色 ID 是 UUID；链接形如 realm.risuai.net/character/<uuid>
+    var u = t.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+    if (u) return u[1].toLowerCase();
+    var seg = t.match(/\/character\/([A-Za-z0-9_-]{6,})/);
+    if (seg) return seg[1];
+    if (/^[A-Za-z0-9_-]{6,}$/.test(t)) return t;
+    return '';
+  }
+  if (source === 'chub') {
+    // 支持整条 chub.ai/characters/<作者>/<卡名> 链接
+    var c = t.match(/chub\.ai\/characters\/([^?#\s]+)/i);
+    if (c) return decodeURIComponent(c[1]).replace(/\/+$/, '');
+  }
   // 其他来源的 ID 可能是 author/name 这种带斜杠的，原样用
   return t;
 }
 
-// 「按 ID 导入」：不用翻列表，直接把链接或 ID 丢进去。
+// 从粘贴进来的链接判断它属于哪个来源：用户不必先手动切来源再粘链接。
+function detectSiteFromLink(raw) {
+  var t = String(raw || '').trim().toLowerCase();
+  if (!t) return '';
+  if (/realm\.risuai\.net/.test(t)) return 'risu';
+  if (/chub\.ai/.test(t)) return 'chub';
+  if (/missai\.(space|me)/.test(t)) return 'missai';
+  if (/iggyj\.com/.test(t)) return 'soulai';
+  if (/meimoai\d*\.com/.test(t)) return 'meimo';
+  return '';
+}
+
+// 「按链接导入」：不用翻列表，直接把链接或 ID 丢进去。
+// 认出来源就自动切（贴 RisuRealm 链接时不用先手动换源），
 // 详情接口拿到的名字/作者会比手填更准，所以先轻量取一次详情补名字，取不到也照常往下走。
 async function doImportById() {
   var input = $('ch-idinput');
-  var id = parseCardId(input ? input.value : '', cfg.source);
+  var raw = input ? String(input.value || '').trim() : '';
+  if (!raw) { flash('先粘一个角色卡链接或 ID', 2600, 'warn'); return; }
+
+  var guess = detectSiteFromLink(raw);
+  if (guess && guess !== cfg.source && SITES[guess]) {
+    cfg.source = guess;
+    if ($('ch-source')) $('ch-source').value = guess;
+    saveSettings();
+    fillKinds();
+    resetBrowse();
+  }
+  var srcId = cfg.source;
+  var id = parseCardId(raw, srcId);
   if (!id) {
-    flash('没认出卡片 ID：' + (cfg.source === 'meimo' ? '妹魔都填数字，或粘带 id= 的链接' : '直接填该来源的卡片 ID'), 3200, 'warn');
+    var tip = srcId === 'meimo' ? '妹魔都填数字，或粘带 id= 的链接'
+      : srcId === 'risu' ? 'RisuRealm 粘 realm.risuai.net/character/<UUID> 的链接，或直接填 UUID'
+      : '直接填该来源的卡片 ID';
+    flash('没认出卡片 ID：' + tip, 3600, 'warn');
     return;
   }
-  if (UI.busy) return;
-  var item = { site: cfg.source, id: id, name: 'ID ' + id, author: '', summary: '', tags: [], cover: '' };
-  setStatus('正在按 ID 取卡 ' + id + '…');
+  if (UI.busy) { flash('正在导入 / 处理中，等当前这张结束再粘下一条', 3000, 'warn'); return; }
+  var item = { site: srcId, id: id, name: 'ID ' + id, author: '', summary: '', tags: [], cover: '' };
+  setStatus('正在按链接取卡 ' + id + '…');
   try {
-    var s = site();
+    var s = SITES[srcId] || site();
     var d = await s.detail(item);
-    if (cfg.source === 'meimo') {
+    if (srcId === 'meimo') {
       var n = meimo.normalizeItem(d);
       if (n) item = n;
     } else if (d && (d.name || (d.data && d.data.name))) {
       item.name = String(d.name || (d.data && d.data.name));
+      if (d.data && d.data.creator) item.author = String(d.data.creator);
     }
   } catch (e) {
     // 取详情失败也继续：导入流程会给出真正的错误原因
   }
+  if (input) input.value = '';
   await importerOne(item);
 }
 
@@ -8203,7 +8451,7 @@ async function importerOne(it) {
     syncImportBtn();
     return;
   }
-  if (UI.busy) return;
+  if (UI.busy) { flash('还有别的操作在跑（检查更新 / 同步记录），等它结束再导这张', 3200, 'warn'); return; }
   if (RESUME.running) { flash('正在接着导上次没导完的卡，等它结束或点「停止」再导这张', 3600, 'warn'); return; }
   if (cfg.skipConfirm !== true) {
     var yes = await askConfirm({
@@ -8657,6 +8905,7 @@ function sourceLabel(rec) {
   if (rec.site === 'missai') return '蜜丝AI';
   if (rec.site === 'soulai') return 'SoulAI';
   if (rec.site === 'chub') return 'Chub.ai';
+  if (rec.site === 'risu') return 'RisuRealm';
   if (rec.site === 'file') return '本地导入';
   return rec.site || '未知';
 }
@@ -10518,6 +10767,8 @@ function fillSettings() {
   set('ch-c-soulaiHost', cfg.soulaiHost);
   set('ch-c-soulaiToken', cfg.soulaiToken);
   set('ch-c-chubHost', cfg.chubHost);
+  set('ch-c-risuHost', cfg.risuHost || 'realm.risuai.net');
+  set('ch-c-risuToken', cfg.risuToken || '');
   set('ch-c-meimoHost', cfg.meimoHost || 'meimoai15.com');
   set('ch-c-transport', cfg.transport);
   set('ch-c-relayPrefix', cfg.relayPrefix);
@@ -10554,6 +10805,8 @@ function doSaveSettings() {
   cfg.soulaiHost = String(val('ch-c-soulaiHost') || 'gre.iggyj.com').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   cfg.soulaiToken = String(val('ch-c-soulaiToken') || '').trim();
   cfg.chubHost = String(val('ch-c-chubHost') || 'gateway.chub.ai').replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  cfg.risuHost = String(val('ch-c-risuHost') || 'realm.risuai.net').replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  cfg.risuToken = String(val('ch-c-risuToken') || '').trim();
   var meimoNewHost = String(val('ch-c-meimoHost') || 'meimoai15.com').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   if (meimoNewHost !== cfg.meimoHost) { cfg.meimoHost = meimoNewHost; meimo._cats = null; }
   cfg.transport = val('ch-c-transport') || 'auto';
@@ -10881,10 +11134,14 @@ try {
   window.__cardHarborInternals = {
     version: VERSION,
     mapVersion: MAP_VERSION,
+    ensureCfg: ensureSettings,
     mapMissai: mapMissai,
     mapSoulai: mapSoulai,
     mapChub: mapChub,
     mapMeimo: mapMeimo,
+    mapRisu: mapRisu,
+    parseCardId: parseCardId,
+    detectSiteFromLink: detectSiteFromLink,
     buildCardForItem: buildCardForItem,
     jsonToCard: jsonToCard,
     cardImageList: cardImageList,
@@ -10910,9 +11167,11 @@ try {
     imgLibDiskPath: imgLibDiskPath,
     getRecs: allRecs,
     meimoSite: meimo,
+    risuSite: risu,
     chubSite: chub,
     missaiSite: missai,
     UI: UI,
+    pruneStaleSelection: pruneStaleSelection,
     loadPage: loadPage,
     popCards: popCards,
     togglePop: togglePop,

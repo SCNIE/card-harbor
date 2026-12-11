@@ -1907,3 +1907,35 @@ select#ch-rec-sort {
 .ch-btn-danger[disabled]{opacity:.5}
 .ch-pop-ico[hidden]{display:none!important}
 .ch-pop-back{background:rgba(255,255,255,.14)}
+
+/* 1.9.4 运行日志面板 */
+.ch-log-mask{display:flex;align-items:center;justify-content:center;padding:12px;z-index:2147483000}
+.ch-log-panel{width:min(96vw,760px);height:min(88vh,760px);display:flex;flex-direction:column;
+  background:#1c1c22;color:#e8e8ef;border:1px solid #35353f;border-radius:14px;overflow:hidden;
+  box-shadow:0 24px 60px rgba(0,0,0,.55)}
+.ch-log-head{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;
+  border-bottom:1px solid #2c2c35;background:#20202a}
+.ch-log-title{font-size:14px;font-weight:600;display:flex;align-items:center;gap:6px}
+.ch-log-tools{display:flex;gap:6px;align-items:center;padding:8px 10px;border-bottom:1px solid #2c2c35;
+  flex-wrap:wrap;background:#1e1e26}
+.ch-log-sel,.ch-log-search{background:#141419;color:#e8e8ef;border:1px solid #35353f;border-radius:8px;
+  font-size:12px;padding:4px 6px;outline:none}
+.ch-log-search{flex:1;min-width:140px}
+.ch-log-prev{font-size:12px;color:#a8a8b8;display:flex;align-items:center;gap:4px;white-space:nowrap}
+.ch-log-body{flex:1;overflow:auto;padding:6px 8px;font-family:ui-monospace,Menlo,Consolas,monospace;
+  font-size:11.5px;line-height:1.55;-webkit-overflow-scrolling:touch}
+.ch-log-row{display:flex;gap:6px;padding:1px 0;border-bottom:1px dashed rgba(255,255,255,.04);word-break:break-all}
+.ch-log-time{color:#6d6d80;flex:none}
+.ch-log-tag{color:#7fd1ff;flex:none;min-width:44px}
+.ch-log-msg{white-space:pre-wrap}
+.ch-log-data{color:#8b8b9c;font-style:normal}
+.ch-log-warn .ch-log-msg{color:#ffcf70}
+.ch-log-error .ch-log-msg{color:#ff8b8b}
+.ch-log-sep{color:#6d6d80;text-align:center;margin:6px 0;font-size:11px}
+.ch-log-empty{color:#7b7b8c;text-align:center;padding:24px 8px;font-family:inherit}
+.ch-log-foot{display:flex;gap:8px;justify-content:flex-end;padding:8px 10px;border-top:1px solid #2c2c35;
+  background:#20202a}
+@media (max-width:480px){
+  .ch-log-panel{height:92vh;width:100%}
+  .ch-log-sel,.ch-log-search{font-size:12px}
+}

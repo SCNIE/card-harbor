@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.9.1';
+var VERSION = '1.9.4';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次改了正文图片的处理（抽出地址、留 Markdown、写进 gallery），
 // 所以 1.6.3 只让蜜丝来源的卡按新规则重写一遍。
@@ -27,7 +27,7 @@ var MAP_VERSION = {
   soulai: '1.5.0',
   chub: '1.5.0',
   meimo: '1.7.8',
-  risu: '1.9.0',
+  risu: '1.9.3',
   file: '1.7.3'
 };
 var DB_KEY = 'card-harbor.db.v1';
@@ -107,6 +107,108 @@ function errMsg(e) {
   if (!e) return '未知错误';
   if (typeof e === 'string') return e;
   return e.message || String(e);
+}
+
+// ------------------------------- 运行日志 ---------------------------------
+// 为什么要有：手机上开不了 DevTools，桌面端让用户翻控制台也不现实。
+// 这里留一份环形日志（时间 / 级别 / 模块 / 消息 / 附加数据），设置页能直接看、能导出。
+// 每次请求（含走了哪条通道、状态码、耗时、字节数）都会落一条，出问题一眼能看出断在哪。
+var CHLOG = { max: 1500, keep: 500, buf: [], lv: 'debug', timer: null, subs: [], prev: null };
+var CHLOG_RANK = { debug: 10, info: 20, warn: 30, error: 40 };
+var CHLOG_KEY = 'cardharbor.logs.v1';
+
+function ch2(n, w) {
+  n = String(n);
+  while (n.length < (w || 2)) n = '0' + n;
+  return n;
+}
+
+function chStamp(t) {
+  var d = new Date(t || Date.now());
+  return ch2(d.getHours()) + ':' + ch2(d.getMinutes()) + ':' + ch2(d.getSeconds()) + '.' + ch2(d.getMilliseconds(), 3);
+}
+
+function chShortUrl(u, lim) {
+  var s = String(u === undefined || u === null ? '' : u).replace(/^https?:\/\//, '');
+  lim = lim || 110;
+  return s.length > lim ? s.slice(0, lim) + '…' : s;
+}
+
+function chArg(v) {
+  var s;
+  if (v === undefined) return '';
+  if (v === null) return 'null';
+  if (typeof v === 'string') s = v;
+  else if (typeof v === 'number' || typeof v === 'boolean') s = String(v);
+  else { try { s = JSON.stringify(v); } catch (e) { s = String(v); } }
+  s = String(s).replace(/\s+/g, ' ');
+  return s.length > 300 ? s.slice(0, 300) + '…(' + s.length + ')' : s;
+}
+
+function chLog(level, tag, msg, data) {
+  try {
+    level = CHLOG_RANK[level] ? level : 'info';
+    if (CHLOG_RANK[level] < CHLOG_RANK[CHLOG.lv]) return;
+    var rec = { t: Date.now(), lv: level, tag: String(tag || '-'), msg: String(msg === undefined || msg === null ? '' : msg), data: chArg(data) };
+    CHLOG.buf.push(rec);
+    if (CHLOG.buf.length > CHLOG.max) CHLOG.buf.splice(0, CHLOG.buf.length - CHLOG.max);
+    try {
+      var fn = level === 'error' ? console.error : (level === 'warn' ? console.warn : console.log);
+      fn.call(console, '[ch:' + rec.tag + '] ' + rec.msg, data === undefined ? '' : data);
+    } catch (e1) { /* ignore */ }
+    chLogPersistSoon();
+    for (var i = 0; i < CHLOG.subs.length; i++) {
+      try { CHLOG.subs[i](rec); } catch (e2) { /* ignore */ }
+    }
+  } catch (e) { /* 日志自己绝不能把主流程搞挂 */ }
+}
+
+function chLogLine(r) {
+  return chStamp(r.t) + ' [' + r.lv + '] ' + r.tag + '  ' + r.msg + (r.data ? '  ' + r.data : '');
+}
+
+function chLogPersistSoon() {
+  if (CHLOG.timer) return;
+  CHLOG.timer = setTimeout(function () {
+    CHLOG.timer = null;
+    try {
+      var tail = CHLOG.buf.slice(-CHLOG.keep).map(chLogLine);
+      localStorage.setItem(CHLOG_KEY, JSON.stringify(tail));
+    } catch (e) { /* 存不下就算了，内存里还有 */ }
+  }, 1500);
+}
+
+function chLogRestore() {
+  try {
+    var arr = JSON.parse(localStorage.getItem(CHLOG_KEY) || '[]');
+    if (Array.isArray(arr) && arr.length) CHLOG.prev = arr.slice(-200);
+  } catch (e) { /* ignore */ }
+}
+
+function chLogDump() {
+  var out = ['# 角色卡仓库 ' + VERSION + ' 运行日志',
+    '# 导出时间 ' + new Date().toLocaleString(),
+    '# 环境 ' + (typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : ''),
+    '# 页面 ' + (typeof location !== 'undefined' ? String(location.origin || '') : ''),
+    ''];
+  if (CHLOG.prev && CHLOG.prev.length) {
+    out.push('--- 上次会话（末尾 ' + CHLOG.prev.length + ' 条）---');
+    out.push.apply(out, CHLOG.prev);
+    out.push('');
+  }
+  out.push('--- 本次会话 ---');
+  CHLOG.buf.forEach(function (r) { out.push(chLogLine(r)); });
+  return out.join('\n');
+}
+
+// 计时器：跑完时自动记一条，超过 8 秒的标成 warn（多半是卡在某个通道上）
+function chTimer(tag, label) {
+  var t0 = Date.now();
+  return function (extra) {
+    var ms = Date.now() - t0;
+    chLog(ms > 8000 ? 'warn' : 'debug', tag, label + ' 用时 ' + ms + 'ms', extra);
+    return ms;
+  };
 }
 
 function sleep(ms) {
@@ -792,15 +894,24 @@ async function request(url, opt) {
   var errors = [];
   for (var i = 0; i < order.length; i++) {
     var t = order[i];
+    var t0 = Date.now();
     try {
       var res = null;
       if (t === 'tauri') res = await tauriRequest(url, opt);
       else if (t === 'host') res = allowRelay ? await hostProxyRequest(url) : null;
       else if (t === 'direct') res = await directRequest(url, opt);
       else if (t === 'relay') res = await relayRequest(url);
-      if (!res) { errors.push(t + ':不可用'); continue; }
+      var ms = Date.now() - t0;
+      if (!res) {
+        errors.push(t + ':不可用');
+        chLog('debug', 'net', (opt.method || 'GET') + ' ' + t + ' 不可用 ' + ms + 'ms', chShortUrl(url));
+        continue;
+      }
       if (res.status >= 400) {
         errors.push(t + ':HTTP ' + res.status);
+        var head = '';
+        try { head = decodeBuf(res.buf || new ArrayBuffer(0)).slice(0, 160); } catch (eH) { head = ''; }
+        chLog('warn', 'net', (opt.method || 'GET') + ' ' + t + ' → HTTP ' + res.status + ' (' + ms + 'ms)', { url: chShortUrl(url), head: head });
         if (res.status === 401 || res.status === 403) {
           return { ok: false, status: res.status, transport: t, error: 'HTTP ' + res.status, buf: res.buf };
         }
@@ -812,11 +923,15 @@ async function request(url, opt) {
         out.text = decodeBuf(res.buf);
         try { out.json = JSON.parse(out.text); } catch (e) { out.json = null; }
       }
+      chLog('debug', 'net', (opt.method || 'GET') + ' ' + t + ' → ' + res.status + ' (' + ms + 'ms, ' +
+        (res.buf ? res.buf.byteLength : 0) + 'B' + (out.json === null && opt.want !== 'binary' ? ', 非JSON' : '') + ')', chShortUrl(url));
       return out;
     } catch (e) {
       errors.push(t + ':' + errMsg(e));
+      chLog('debug', 'net', (opt.method || 'GET') + ' ' + t + ' 抛错 ' + (Date.now() - t0) + 'ms', { url: chShortUrl(url), err: errMsg(e) });
     }
   }
+  chLog('error', 'net', (opt.method || 'GET') + ' 全部通道失败', { url: chShortUrl(url), errors: errors.join(' / ') });
   return { ok: false, error: errors.join(' / '), transport: order[order.length - 1] };
 }
 
@@ -1291,19 +1406,26 @@ var chub = {
 
 // ---------------------------- 站点：RisuRealm ------------------------------
 // realm.risuai.net 是 RisuAI 的公开角色库，卡片本身就是酒馆同格式（V2 / V3）。
-// 官方只文档化了一个下载端点（/help/api），并明确写了「不允许调用未文档化接口」，
-// 所以这里不做列表抓取、不猜它的站内搜索接口：浏览页没有列表，
-// 改为「粘 realm.risuai.net/character/<ID> 链接或直接填 ID」导入。
-//   GET /api/v1/download/json-v2/<uuid>?cors=true&access_token=guest  → 标准 V2 卡
-//   GET /api/v1/download/png-v2/<uuid>?cors=true&access_token=guest   → 带 chara/ccv3 的 PNG（头像）
+// 官方文档（/help/api）只写了下载端点、并注明「不要调用未文档化接口」，
+// 所以这里**不碰它的 /api 列表接口**，浏览走它自己的公开网页（SvelteKit 服务端渲染，
+// 卡片是直接写在 HTML 里的，属于公开页面而不是私有接口）：
+//   下载：GET /api/v1/download/json-v2/<uuid>?cors=true&access_token=guest  → 标准 V2 卡
+//         GET /api/v1/download/png-v2/<uuid>?cors=true&access_token=guest   → 带 chara/ccv3 的 PNG（头像）
+// 浏览（实测 2026-12）：
+//   GET /                     → 首页 60 张（154KB，60 个 /character/<uuid>）
+//   GET /?q=<关键词>           → 搜索，第 1 页 30 张
+//   GET /?q=<关键词>&page=2    → 第 2 页有效（第 3 页起视总数而定，空了就停）
+//   GET /?q=tag%3A<标签>       → 按标签，和搜索同一条通道
+//   GET /?page=2（无 q）        → 站点返回错误页，所以无关键词时只给首页 60 张
 // cors=true 是它自己提供的开关，打开后浏览器直连就能读，不需要中继。
 // non_commercial=true 让「非商用 + 限制 API」的卡也能下（本扩展非商用）。
 var risu = {
   id: 'risu',
   label: 'RisuRealm',
   hosts: ['realm.risuai.net'],
-  kinds: [{ id: 'link', label: '按链接导入' }],
+  kinds: [{ id: 'hot', label: '热门（首页）' }],
   _cache: {},
+  _home: null,
   host: function () {
     return String(cfg.risuHost || 'realm.risuai.net').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   },
@@ -1317,30 +1439,226 @@ var risu = {
       '?cors=true&non_commercial=true&access_token=' + encodeURIComponent(tok);
   },
   pngUrl: function (id) { return this.api('png-v2', id); },
-  list: async function () {
+  listUrl: function (kind, page, keyword) {
+    var k = String(kind || '');
+    var kw = String(keyword || '').trim();
+    // 标签榜单：下拉里选「#tag」时 kind 就是 tag:xxx，和搜索走同一个 q 参数
+    if (!kw && k.indexOf('tag:') === 0) kw = k;
+    var p = Number(page) || 1;
+    var qs = [];
+    if (kw) qs.push('q=' + encodeURIComponent(kw));
+    if (p > 1) qs.push('page=' + p);
+    return this.base() + '/?' + qs.join('&');
+  },
+  list: async function (kind, page, keyword) {
+    var p = Number(page) || 1;
+    var kw = String(keyword || '').trim();
+    var k = String(kind || '');
+    var eff = kw || (/^tag:/.test(k) ? k : '');
+    // 没关键词时站点不接受 page>1（会返回错误页），只给首页 60 张
+    if (p > 1 && !eff) {
+      return {
+        ok: true, total: 0, hasMore: false, items: [],
+        note: 'RisuRealm 首页只给前几十张、没法直接翻页。想看更多就在上面输入关键词（英文 / 日文效果好，中文支持很差），或从「榜单」里挑一个标签。'
+      };
+    }
+    var url = this.listUrl(kind, p, keyword);
+    var r = await request(url, {
+      method: 'GET',
+      want: 'text',
+      headers: { 'Accept': 'text/html,application/xhtml+xml' }
+    });
+    if (!r.ok) return { ok: false, error: r.error || ('HTTP ' + r.status) };
+    var html = String(r.text || '');
+    var items = this.parseList(html);
+    if (!items.length && /RisuRealm\s*-\s*Error/i.test(html)) {
+      return {
+        ok: true, total: 0, hasMore: false, items: [],
+        note: eff ? ('「' + eff.replace(/^tag:/, '') + '」没有结果，或这一页已经翻到底了。') : 'RisuRealm 返回了错误页，稍后再试。',
+        transport: r.transport
+      };
+    }
     return {
-      ok: true, total: 0, hasMore: false, items: [],
-      note: 'RisuRealm 只开放了下载接口、没有可翻页的列表。把 realm.risuai.net/character/<ID> 的链接或 ID 粘到下面「按链接导入」，回车就导。'
+      ok: true,
+      total: 0,
+      // 站点每页 16~30 张且不给总数：拿满 10 张就认为还有下一页，翻到空页自然停
+      hasMore: eff ? items.length >= 10 : false,
+      items: items,
+      transport: r.transport,
+      note: eff ? '' : 'RisuRealm 首页推荐（站点不给更多页，想看更多请搜关键词或选标签）。'
     };
   },
+  // 卡片块形状（服务端渲染，实测）：
+  //   <a class="border p-4 ..." href="/character/<uuid>">
+  //     <img src="https://sv.risuai.xyz/resource/<hash>" alt="名字">
+  //     <h2 ...>名字</h2> <span ...>By 作者</span> <p ...>简介</p>
+  //   </a>
+  parseList: function (html) {
+    var h = String(html || '');
+    var out = [];
+    var seen = {};
+    // 卡片块里还嵌着标签小链接（<a href="/?q=tag%3Axxx">），所以不能用懒匹配到 </a>，
+    // 否则整块会在第一个标签处被截断。改成「一直到下一张卡片的 <a> 为止」。
+    // RisuRealm 的 ID 有两种：UUID（36 位）和 40 位 hex（素材包 / 商城卡都是这种）
+    var RISU_ID = '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{40})';
+    var re = new RegExp('<a\\b[^>]*href="/character/' + RISU_ID + '"[\\s\\S]*?(?=<a\\b[^>]*href="/character/|$)', 'g');
+    var m;
+    while ((m = re.exec(h))) {
+      var id = String(m[1]).toLowerCase();
+      if (seen[id]) continue;
+      seen[id] = 1;
+      var blk = m[0];
+      var imgTag = (/<img\b[^>]*>/i.exec(blk) || [''])[0];
+      var nameM = /<h2\b[^>]*>([\s\S]*?)<\/h2>/i.exec(blk);
+      var name = nameM ? htmlToText(nameM[1]).replace(/\s+/g, ' ').trim() : '';
+      if (!name && imgTag) name = tagAttr(imgTag, 'alt');
+      var byM = /<span\b[^>]*>[\s\S]{0,40}?By\s+([\s\S]*?)<\/span>/i.exec(blk);
+      var author = byM ? htmlToText(byM[1]).replace(/\s+/g, ' ').trim() : '';
+      var pM = /<p\b[^>]*>([\s\S]*?)<\/p>/i.exec(blk);
+      var summary = pM ? htmlToText(pM[1]).replace(/\s+/g, ' ').trim().slice(0, 200) : '';
+      var tags = [];
+      var tre = /href="\/\?q=tag(?:%3A|:)([^"]+)"[^>]*>([^<]*)/g;
+      var tm;
+      while ((tm = tre.exec(blk))) {
+        var tg = tm[2] || tm[1];
+        try { tg = decodeURIComponent(String(tg || '')); } catch (eT) { /* 保持原样 */ }
+        tg = String(tg || '').replace(/\+/g, ' ').trim();
+        if (tg && tags.indexOf(tg) < 0) tags.push(tg);
+        if (tags.length >= 8) break;
+      }
+      out.push(this.normalizeItem({
+        id: id,
+        name: name || '未命名',
+        author: author,
+        summary: summary,
+        tags: tags,
+        cover: imgTag ? normalizeImgUrl(tagAttr(imgTag, 'src')) : ''
+      }));
+    }
+    return out;
+  },
+  normalizeItem: function (raw) {
+    if (!raw || !raw.id) return null;
+    return {
+      site: 'risu',
+      id: String(raw.id),
+      name: raw.name || '未命名',
+      author: raw.author || '',
+      summary: raw.summary || '',
+      tags: Array.isArray(raw.tags) ? raw.tags : [],
+      cover: raw.cover || '',
+      rev: '',
+      updated: '',
+      raw: raw
+    };
+  },
+  // 榜单：首页里每个标签都是 <a href="/?q=tag%3Axxx">，抄下来做成下拉项，
+  // 这样 RisuRealm 也能像别的源一样「按榜单翻」，而不是只有搜索框。
+  loadKinds: async function (force) {
+    var fresh = this._home && (Date.now() - this._home.at) < 5 * 60 * 1000;
+    if (!fresh) {
+      var r = await request(this.base() + '/', {
+        method: 'GET',
+        want: 'text',
+        headers: { 'Accept': 'text/html,application/xhtml+xml' }
+      });
+      if (!r.ok) return this.kinds;
+      this._home = { at: Date.now(), html: String(r.text || '') };
+    } else if (!force) {
+      // 已有缓存，直接用
+    }
+    var html = this._home.html || '';
+    var tags = [];
+    var seen = {};
+    var re = /href="\/\?q=tag(?:%3A|:)([^"&]+)"/g;
+    var m;
+    while ((m = re.exec(html))) {
+      var t = m[1];
+      try { t = decodeURIComponent(t); } catch (e) { /* 保持原样 */ }
+      t = String(t).replace(/\+/g, ' ').trim();
+      if (!t) continue;
+      var key = t.toLowerCase();
+      if (seen[key]) continue;
+      seen[key] = 1;
+      tags.push({ id: 'tag:' + t, label: '#' + t });
+      if (tags.length >= 40) break;
+    }
+    return [{ id: 'hot', label: '热门（首页）' }].concat(tags);
+  },
+  cardPage: function (id) {
+    return this.base() + '/character/' + encodeURIComponent(id);
+  },
+  // 站点上的卡有三类，下载端点完全不同（实测 2026-12）：
+  //   · 普通卡           json-v3 / json-v2 = 200，png-v3 = 200
+  //   · 只有 V3 的卡      json-v3 = 200，json-v2 = 400（"Invalid response from server"）
+  //   · CharX 素材包      json* / png* 全 400/403，只有 charx-v3 = 200（动辄几十 MB 的素材包，
+  //                      里面没有酒馆能用的纯文本卡）
+  // 以前只打 json-v2，于是「只有 V3 的卡」和「CharX 卡」全被误报成「作者关闭了导出」。
+  // 现在按 v3 → v2 → v1 依次试；都失败再看一眼角色页，把失败原因说清楚。
   detail: async function (item) {
     var id = String((item && item.id) || '').trim();
     if (!id) throw new Error('缺少卡片 ID');
     var hit = this._cache[id];
     if (hit && (Date.now() - hit.at) < 60000) return hit.card;
-    var r = await getJson(this.api('json-v2', id), this.headers());
-    if (!r.ok) {
-      if (/404/.test(String(r.error))) throw new Error('RisuRealm 上没有这个 ID（可能已删除或链接不对）');
-      if (/403/.test(String(r.error))) throw new Error('这张卡不允许下载（作者关闭了导出）');
-      throw new Error('取卡失败：' + r.error);
+    var last = null;
+    var gone = false;
+    var formats = ['json-v3', 'json-v2', 'json'];
+    for (var i = 0; i < formats.length; i++) {
+      var r = await getJson(this.api(formats[i], id), this.headers());
+      if (r.ok) {
+        var d = r.data;
+        if (!d || typeof d !== 'object' || !d.data || typeof d.data !== 'object') {
+          last = { error: '返回的不是标准角色卡' };
+          continue;
+        }
+        var card = { spec: 'chara_card_v2', spec_version: '2.0', data: d.data };
+        this._cache[id] = { at: Date.now(), card: card };
+        return card;
+      }
+      last = r;
+      if (/404/.test(String(r.error || ''))) { gone = true; break; }
+      // 400/403 是站点给的确定回答（这张卡在这个格式下没有数据），
+      // 换格式也没用，别再 3 个格式 × 3 条通道地重试一遍（否则一张素材包要等十几秒）。
+      if (/(?:direct|tauri):HTTP 4\d\d/.test(String(r.error || ''))) break;
     }
-    var d = r.data;
-    if (!d || typeof d !== 'object' || !d.data || typeof d.data !== 'object') {
-      throw new Error('返回的不是标准角色卡（可能是错误的 ID）');
+    if (gone) throw new Error('RisuRealm 上没有这个 ID（可能已删除或链接不对）');
+    var why = '';
+    try { why = await this.whyNotImportable(id); } catch (eWhy) { why = ''; }
+    if (why) throw new Error(why);
+    throw new Error('取卡失败：' + ((last && last.error) || '未知错误'));
+  },
+  // 下载全挂了才来这儿：读角色页，看它到底提供哪种下载
+  whyNotImportable: async function (id) {
+    var p = this._probe && this._probe[id];
+    if (p && (Date.now() - p.at) < 10 * 60 * 1000) return p.why;
+    var r = await request(this.cardPage(id), {
+      method: 'GET',
+      want: 'text',
+      headers: { 'Accept': 'text/html,application/xhtml+xml' }
+    });
+    var why = '';
+    if (r.ok) {
+      var html = String(r.text || '');
+      var fmts = [];
+      var re = /\/api\/v1\/download\/([a-z0-9-]+)\//gi;
+      var m;
+      while ((m = re.exec(html))) {
+        var f = String(m[1]).toLowerCase();
+        if (fmts.indexOf(f) < 0) fmts.push(f);
+      }
+      var hasCharx = fmts.some(function (f) { return f.indexOf('charx') === 0; });
+      var hasCard = fmts.some(function (f) { return f.indexOf('json') === 0; });
+      if (hasCharx && !hasCard) {
+        why = '这张卡是 CharX 素材包（立绘 / 素材 / 模组，动辄几十 MB），RisuRealm 没有提供纯文本卡，酒馆导不进去。换一张吧。';
+      } else if (!fmts.length) {
+        why = '这张卡没有开放下载（作者没勾导出，或需要登录）。';
+      } else {
+        why = '这张卡暂时下不下来（站点返回错误），换一张试试。';
+      }
     }
-    var card = { spec: 'chara_card_v2', spec_version: '2.0', data: d.data };
-    this._cache[id] = { at: Date.now(), card: card };
-    return card;
+    this._probe = this._probe || {};
+    this._probe[id] = { at: Date.now(), why: why };
+    return why;
   }
 };
 
@@ -1352,7 +1670,7 @@ var risu = {
 //   GET  /api/conf/query                                   → 站点配置（分享域名等）
 // 图片一律是相对路径，拼上 https://r2.<当前镜像域名> 就能取；
 // 正文里偶尔也有第三方图床的绝对地址（如 img.bian666.cf），照样按外链处理。
-var MEIMO_MIRRORS = ['meimoai15.com', 'meimoai14.com', 'meimoai3.com'];
+var MEIMO_MIRRORS = ['meimoai15.com', 'meimoai14.com'];
 var MEIMO_DEFAULT_HOST = 'meimoai15.com';
 
 var meimo = {
@@ -1444,21 +1762,30 @@ var meimo = {
     var lastErr = '';
     for (var i = 0; i < hosts.length; i++) {
       var h = hosts[i];
+      var t0 = Date.now();
       var r = await postJson('https://' + h + path, body || {}, this.headers());
       if (r.ok) {
+        chLog('debug', 'meimo', path + ' → ' + h + ' 成功 (' + (Date.now() - t0) + 'ms)', {
+          code: r.data && r.data.code, transport: r.transport
+        });
         if (h !== cur) {
           try {
             cfg.meimoHost = h;
             saveSettings();
             this._cats = null;
             warn('妹魔都主域名不可用，已自动切到 ' + h);
+            chLog('warn', 'meimo', '主域名不可用，已切到 ' + h);
           } catch (e) { /* ignore */ }
         }
         return r;
       }
       lastErr = r.error || '';
+      chLog('warn', 'meimo', path + ' → ' + h + ' 失败 (' + (Date.now() - t0) + 'ms)', lastErr);
     }
-    return { ok: false, error: lastErr || '所有镜像都连不上' };
+    var msg = lastErr || '所有镜像都连不上';
+    if (/HTTP (403|429)/.test(msg)) msg += '（站点在限流/拦请求，等几分钟或换网络再试）';
+    chLog('error', 'meimo', path + ' 所有镜像都不通', msg);
+    return { ok: false, error: msg };
   },
   list: async function (kind, page, keyword, size) {
     // 服务端每页最多 100 条（传 200 会直接返回 0 条），这里统一夹到 100
@@ -1468,10 +1795,16 @@ var meimo = {
     var r = await this.fetchApi('/api/role/list', body);
     if (!r.ok) return { ok: false, error: r.error };
     var j = r.data || {};
-    if (j.code !== 200) return { ok: false, error: '接口 code=' + j.code + ' ' + (j.message || '') };
+    if (j.code !== 200) {
+      chLog('error', 'meimo', '列表接口业务报错 code=' + j.code, j.message || '');
+      return { ok: false, error: '接口 code=' + j.code + ' ' + (j.message || '') };
+    }
     var data = j.data || {};
     var list = Array.isArray(data.content) ? data.content : [];
     var items = list.map(this.normalizeItem, this).filter(Boolean);
+    chLog('debug', 'meimo', '列表 第' + (Number(page) || 1) + '页 → ' + list.length + ' 条（可用 ' + items.length + ' 条）', {
+      kind: kind, transport: r.transport
+    });
     return {
       ok: true,
       // 服务端的 total 恒为 0（后端 bug），只能按「本页是否满页」判断还有没有下一页
@@ -1514,12 +1847,26 @@ var meimo = {
     };
   },
   detail: async function (item) {
+    var t0 = Date.now();
     var r = await this.fetchApi('/api/role/query', { id: Number(item.id) || item.id });
-    if (!r.ok) throw new Error('取详情失败：' + r.error);
+    if (!r.ok) {
+      chLog('error', 'meimo', '详情 #' + item.id + ' 请求失败', r.error);
+      throw new Error('取详情失败：' + r.error);
+    }
     var j = r.data || {};
-    if (j.code !== 200) throw new Error('详情接口 code=' + j.code + ' ' + (j.message || ''));
+    if (j.code !== 200) {
+      chLog('error', 'meimo', '详情 #' + item.id + ' 业务报错 code=' + j.code, j.message || '');
+      throw new Error('详情接口 code=' + j.code + ' ' + (j.message || ''));
+    }
     var d = j.data;
-    if (!d || typeof d !== 'object') throw new Error('详情里没有角色数据');
+    if (!d || typeof d !== 'object') {
+      chLog('error', 'meimo', '详情 #' + item.id + ' 没有角色数据', chArg(r.data).slice(0, 120));
+      throw new Error('详情里没有角色数据');
+    }
+    chLog('debug', 'meimo', '详情 #' + item.id + ' 成功 (' + (Date.now() - t0) + 'ms)', {
+      name: d.name, hasFirst: !!String(d.beginning || d.beginningZh || '').trim(),
+      personality: d.personality ? 1 : 0, transport: r.transport
+    });
     return d;
   },
   // 站内搜索不可用（服务端把 keyword/searchKey 全忽略），沿用 SoulAI 那套：
@@ -1729,7 +2076,7 @@ function imgLibDiskPath() {
   return HOST_DIRS.resource + sep + 'data' + sep + 'default-user' + sep + 'user' + sep + 'images' + sep + dir + sep;
 }
 
-function imgExtOf(url, contentType) {
+function imgExtOf(url, contentType, b64) {
   var ct = String(contentType || '').toLowerCase();
   if (ct.indexOf('png') >= 0) return 'png';
   if (ct.indexOf('webp') >= 0) return 'webp';
@@ -1738,6 +2085,14 @@ function imgExtOf(url, contentType) {
   if (ct.indexOf('bmp') >= 0) return 'bmp';
   var m = String(url || '').toLowerCase().match(/\.(png|jpg|jpeg|webp|gif|bmp)(?:$|\?|#)/);
   if (m) return m[1] === 'jpeg' ? 'jpg' : m[1];
+  // 有的图床（RisuRealm 的 sv.risuai.xyz 就是）既不给 Content-Type、地址也没有扩展名，
+  // 一律按 png 存会把 webp 写成 .png。按内容头认一下。
+  var head = String(b64 || '').slice(0, 12);
+  if (head.indexOf('UklGR') === 0) return 'webp';       // RIFF
+  if (head.indexOf('iVBOR') === 0) return 'png';
+  if (head.indexOf('/9j/') === 0) return 'jpg';
+  if (head.indexOf('R0lGOD') === 0) return 'gif';
+  if (head.indexOf('Qk') === 0) return 'bmp';
   return 'png';
 }
 
@@ -1812,7 +2167,40 @@ function sleepMs(ms) {
 }
 
 // 单轮：三条通道按顺序试一遍，成功就返回
+// 图床域名换个镜像还能取：妹魔都只有 r2.meimoai15/14 两个图床活着，
+// 镜像域名切到别的（或用户手填了一个老域名）时，r2.<旧域名> 必然连不上，
+// 这一类地址在下载失败后自动换图床再试一次，别让整张卡的图全丢。
+function imgUrlVariants(url) {
+  var out = [url];
+  try {
+    var m = String(url).match(/^https?:\/\/r2\.([^/]+)\//i);
+    if (m) {
+      var host = m[1].toLowerCase();
+      ['meimoai15.com', 'meimoai14.com'].forEach(function (h) {
+        if (h === host) return;
+        var alt = String(url).replace(/^https?:\/\/r2\.[^/]+\//i, 'https://r2.' + h + '/');
+        if (out.indexOf(alt) < 0) out.push(alt);
+      });
+    }
+  } catch (e) { /* ignore */ }
+  return out;
+}
+
 async function downloadImageOnce(url) {
+  var list = imgUrlVariants(url);
+  var last = null;
+  for (var i = 0; i < list.length; i++) {
+    var r = await downloadImageOnceRaw(list[i]);
+    if (r && r.b64) {
+      if (i > 0) chLog('warn', 'img', '图床换域名才取到', chShortUrl(list[0], 60) + ' → ' + chShortUrl(list[i], 60));
+      return r;
+    }
+    if (!r || !r.dead) last = r || last;
+  }
+  return last;
+}
+
+async function downloadImageOnceRaw(url) {
   var isGif = /\.gif(?:$|\?|#)/i.test(url);
   var wsrv = 'https://wsrv.nl/?url=' + encodeURIComponent(url) + (isGif ? '&output=gif' : '&n=-1');
   var channels = [
@@ -2096,7 +2484,7 @@ async function localizeCardImages(card, mapped) {
       var job = order[cursor++];
       var dl = await downloadImageBytes(job.url);
       if (!dl) { failCount++; job.im.localFailed = true; done++; continue; }
-      var fmt = imgExtOf(job.url, dl.type);
+      var fmt = imgExtOf(job.url, dl.type, dl.b64);
       var name = libFileName(job.url, job.idx);
       var saved = await saveImageToLib(dl.b64, fmt, name);
       if (!saved.ok) {
@@ -2424,15 +2812,19 @@ function buildBook(entries, name, source) {
       });
     }
     if (e.entryID !== undefined) ext[sourceKey + '_entry_id'] = e.entryID;
+    if (e.useRegex !== undefined) ext.use_regex = !!e.useRegex;
     out.push({
       id: i,
       keys: keys,
       secondary_keys: normKeys(e.secondaryKeys),
+      // name 是 V2 规范里的条目标题（酒馆世界书面板就显示它），缺了会显示成一串数字
+      name: comment || keys[0] || ('条目 ' + (i + 1)),
       comment: comment || keys[0] || '',
       content: content,
       constant: !!e.constant,
       selective: !!e.selective,
       insertion_order: typeof e.insertionOrder === 'number' ? e.insertionOrder : 100,
+      priority: typeof e.priority === 'number' ? e.priority : 10,
       enabled: e.enabled !== false,
       position: normPosition(e.position),
       case_sensitive: cs,
@@ -3351,6 +3743,7 @@ function chubBookEntries(entries) {
       depth: typeof ex.depth === 'number' ? ex.depth : undefined,
       probability: e.probability,
       entryID: e.id,
+      useRegex: (e.use_regex !== undefined ? !!e.use_regex : (ex.use_regex !== undefined ? !!ex.use_regex : undefined)),
       // Chub 条目自己的行为字段（递归、权重、分组、向量化等），
       // 原来只迁了 depth/probability，导入后会退回酒馆默认值。
       extraExtensions: chubEntryBehavior(ex)
@@ -3481,18 +3874,89 @@ function mapChub(node) {
 //   · character_book 走和 Chub 同一条转换（两边都是 V2 条目结构）
 //   · 头像用 png-v2：它返回的就是整张卡（带 chara/ccv3 块的 PNG），当头像正合适
 //   · 把来源信息塞进 extensions.risu，更新检测和「打开原站」都靠它
+// RisuRealm 的正文插图不是 URL，而是**素材名**：
+//   <img src="nishino_sfw_school_curious">   /   <img cmd="hayase_school_uniform_smirk">
+// 真身写在 data.assets 里：{ name:'nishino_sfw_school_curious', uri:'risustored:<hash>', ext:'png' }
+// 对应 https://sv.risuai.xyz/resource/<hash>。
+// 酒馆不认素材名，会当相对路径去请求 → 整篇都是破图，这就是「导进去不能用」的主因之一。
+var RISU_ASSET_HOST = 'https://sv.risuai.xyz/resource/';
+
+function risuAssetMap(src) {
+  var map = {};
+  var arr = (src && Array.isArray(src.assets)) ? src.assets : [];
+  arr.forEach(function (a) {
+    if (!a || typeof a !== 'object') return;
+    var nm = String(a.name || '').trim();
+    if (!nm) return;
+    var uri = String(a.uri || '').trim();
+    var m = uri.match(/^risu(?:stored|asset):([0-9a-fA-F]+)$/);
+    if (m) map[nm] = RISU_ASSET_HOST + m[1];
+    else if (/^https?:\/\//i.test(uri)) map[nm] = uri;
+  });
+  return map;
+}
+
+// 把 <img> 换成酒馆能直接显示的直链；素材名对不上的（作者删了素材 / ccdefault:）整段去掉，
+// 免得正文里留一排破图。其它属性（class/style/宽高/alt）保留。
+function risuFixImages(text, map, stats) {
+  if (typeof text !== 'string' || !text) return text;
+  if (text.indexOf('<img') < 0 && text.indexOf('<IMG') < 0) return text;
+  return text.replace(/<img\b[^>]*>/gi, function (tag) {
+    var raw = tagAttr(tag, 'src') || tagAttr(tag, 'cmd') || '';
+    var url = map[raw] || '';
+    if (!url) {
+      if (/^risu(?:stored|asset):/i.test(raw)) {
+        var h = raw.replace(/^risu(?:stored|asset):/i, '');
+        if (/^[0-9a-fA-F]+$/.test(h)) url = RISU_ASSET_HOST + h;
+      } else if (/^https?:\/\//i.test(raw)) {
+        url = raw;
+      }
+    }
+    if (!url) { if (stats) stats.dropped++; return ''; }
+    if (stats) stats.fixed++;
+    var keep = '';
+    ['class', 'style', 'width', 'height', 'alt'].forEach(function (k) {
+      var v = tagAttr(tag, k);
+      if (v) keep += ' ' + k + '="' + v.replace(/"/g, '&quot;') + '"';
+    });
+    return '<img src="' + url + '"' + keep + '>';
+  });
+}
+
+// 卡里当作头像用的素材：优先 type=icon，其次名字是 icon/main 的
+function risuIconUrl(src, map) {
+  var arr = (src && Array.isArray(src.assets)) ? src.assets : [];
+  var pick = null;
+  for (var i = 0; i < arr.length; i++) {
+    var a = arr[i];
+    if (!a || typeof a !== 'object') continue;
+    var nm = String(a.name || '').trim();
+    var url = map[nm] || '';
+    if (!url) continue;
+    if (String(a.type || '') === 'icon') return url;
+    if (!pick && /^(icon|main|avatar)$/i.test(nm)) pick = url;
+  }
+  return pick || '';
+}
+
 function mapRisu(raw, item) {
   var src = (raw && raw.data && typeof raw.data === 'object') ? raw.data : (raw || {});
   var id = String((item && item.id) || '').trim();
   var name = String(src.name || '').trim() || '未命名';
-  var desc = String(src.description || '').trim();
-  var first = String(src.first_mes || '').trim();
+  var imgStats = { fixed: 0, dropped: 0 };
+  var assetMap = risuAssetMap(src);
+  function fixText(t) { return risuFixImages(t, assetMap, imgStats); }
+  var desc = fixText(String(src.description || '').trim());
+  var first = fixText(String(src.first_mes || '').trim());
   var altsRaw = Array.isArray(src.alternate_greetings) ? src.alternate_greetings : [];
-  var alts = altsRaw.map(function (g) { return String(g || '').trim(); }).filter(Boolean);
+  var alts = altsRaw.map(function (g) { return fixText(String(g || '').trim()); }).filter(Boolean);
   var mesRaw = src.mes_example;
   var mes = Array.isArray(mesRaw)
-    ? mesRaw.map(function (x) { return String(x || '').trim(); }).filter(Boolean).join('\n\n')
-    : String(mesRaw || '').trim();
+    ? mesRaw.map(function (x) { return fixText(String(x || '').trim()); }).filter(Boolean).join('\n\n')
+    : fixText(String(mesRaw || '').trim());
+  var notes = fixText(String(src.creator_notes || '').trim());
+  var sysPrompt = fixText(String(src.system_prompt || '').trim());
+  var postHist = fixText(String(src.post_history_instructions || '').trim());
   var tags = uniqTags((Array.isArray(src.tags) ? src.tags : []).map(function (t) {
     return String(t && typeof t === 'object' ? (t.name || t.title || t.tag || '') : (t || ''));
   }), 9999, true);
@@ -3500,7 +3964,15 @@ function mapRisu(raw, item) {
   var book = null;
   var cb = src.character_book;
   if (cfg.withBook && cb && Array.isArray(cb.entries) && cb.entries.length) {
-    book = buildBook(chubBookEntries(cb.entries), name, 'RisuRealm');
+    // 世界书条目正文里同样会用素材名放图（CG 卡尤其多），一起换成直链
+    var fixedEntries = cb.entries.map(function (e) {
+      if (!e || typeof e !== 'object') return e;
+      var c = {};
+      Object.keys(e).forEach(function (k) { c[k] = e[k]; });
+      c.content = fixText(typeof e.content === 'string' ? e.content : String(e.content || ''));
+      return c;
+    });
+    book = buildBook(chubBookEntries(fixedEntries), name, 'RisuRealm');
     if (book) {
       if (cb.name) book.name = String(cb.name).trim();
       if (cb.description) book.description = String(cb.description).trim();
@@ -3508,8 +3980,16 @@ function mapRisu(raw, item) {
   }
 
   var warnings = [];
+  // 主开场白空着、只有备用开场白的卡（Risu 上不少）：酒馆进去是一片空白，
+  // 看着就是「导入了个空卡」。这里把第一条备用开场白顶上来当主开场白。
+  if (!first && alts.length) {
+    first = alts.shift();
+    warnings.push('原卡没有主开场白，已用第一条备用开场白顶上');
+  }
   if (!desc && !first) warnings.push('卡里既没有正文也没有开场白');
   if (cb && (!cfg.withBook || !book)) warnings.push('世界书未导入（开关关闭或条目为空）');
+  if (imgStats.fixed) warnings.push('卡内 ' + imgStats.fixed + ' 张插图已转成可显示的直链');
+  if (imgStats.dropped) warnings.push(imgStats.dropped + ' 张插图找不到素材，已去掉占位');
 
   // 先搬原 extensions，再挂自己的：不能反过来，否则会把 Risu 的字段盖掉
   var ext = {};
@@ -3522,11 +4002,19 @@ function mapRisu(raw, item) {
     id: id,
     url: 'https://' + risu.host() + '/character/' + encodeURIComponent(id),
     pngUrl: id ? risu.pngUrl(id) : '',
-    jsonUrl: id ? risu.api('json-v2', id) : '',
+    jsonUrl: id ? risu.api('json-v3', id) : '',
     characterVersion: String(src.character_version || ''),
     creator: String(src.creator || ''),
+    assets: (Array.isArray(src.assets) ? src.assets.length : 0),
     convertedBy: 'card-harbor ' + VERSION
   };
+
+  var iconUrl = risuIconUrl(src, assetMap);
+  var coverUrl = String((item && item.cover) || '');
+  // 有些卡（只有 V3 的）根本没有可下载的整卡 PNG，头像得退回素材里的 icon / 列表封面
+  var avatarFallbacks = [];
+  if (iconUrl) avatarFallbacks.push(iconUrl);
+  if (coverUrl && coverUrl !== iconUrl) avatarFallbacks.push(coverUrl);
 
   var card = {
     spec: 'chara_card_v2',
@@ -3538,9 +4026,9 @@ function mapRisu(raw, item) {
       scenario: String(src.scenario || '').trim(),
       first_mes: first,
       mes_example: mes,
-      creator_notes: String(src.creator_notes || '').trim(),
-      system_prompt: String(src.system_prompt || '').trim(),
-      post_history_instructions: String(src.post_history_instructions || '').trim(),
+      creator_notes: notes,
+      system_prompt: sysPrompt,
+      post_history_instructions: postHist,
       alternate_greetings: alts,
       character_book: book || undefined,
       tags: tags,
@@ -3550,6 +4038,9 @@ function mapRisu(raw, item) {
     }
   };
   if (!book) delete card.data.character_book;
+  // data.assets 是 Risu 自己的素材清单（几百条、带 risustored 伪协议），
+  // 酒馆既不用也存不下；素材已经换成直链写进正文，这里不再带走。
+  try { delete card.data.assets; } catch (eDa) { /* ignore */ }
 
   return {
     card: card,
@@ -3562,6 +4053,7 @@ function mapRisu(raw, item) {
       panelFenced: false,
       hasBook: !!book,
       avatarUrl: id ? risu.pngUrl(id) : '',
+      avatarFallbacks: avatarFallbacks,
       referer: 'https://' + risu.host() + '/',
       warnings: warnings,
       note: warnings.length ? warnings[0] : ''
@@ -5411,10 +5903,92 @@ async function resolveDup(item, card) {
 }
 
 // ------------------------------- 导入 -------------------------------------
+// 最后一道「酒馆能直接吃」的整形：
+// 各站点原始数据字段名/类型五花八门（缺字段、null、字符串当数组、世界书条目没有 name/priority），
+// 直接塞给 /api/characters/create 会出现「卡建出来了但里面是空/字段错位」。
+// 这里只做补全与类型修正（不删原字段），保证交给宿主的一定是标准 V2 形状。
+function stV2Shape(card) {
+  var fixes = [];
+  if (!card || typeof card !== 'object') return fixes;
+  if (card.spec !== 'chara_card_v2' || card.spec_version !== '2.0') fixes.push('spec');
+  card.spec = 'chara_card_v2';
+  card.spec_version = '2.0';
+  var d = card.data;
+  if (!d || typeof d !== 'object' || Array.isArray(d)) d = card.data = {};
+  ['name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example',
+    'creator_notes', 'system_prompt', 'post_history_instructions', 'creator', 'character_version'
+  ].forEach(function (k) {
+    if (typeof d[k] !== 'string') {
+      d[k] = (d[k] === null || d[k] === undefined) ? '' : String(d[k]);
+      fixes.push(k + ':类型');
+    }
+  });
+  d.name = String(d.name || '').trim() || '未命名';
+  if (!String(d.character_version || '').trim()) d.character_version = '1';
+  function strArr(v) {
+    var arr = Array.isArray(v) ? v : (v === null || v === undefined || v === '' ? [] : [v]);
+    return arr.map(function (x) {
+      return String(x === null || x === undefined ? '' : (typeof x === 'object' ? (x.name || x.title || '') : x)).trim();
+    }).filter(Boolean);
+  }
+  if (!Array.isArray(d.alternate_greetings)) fixes.push('alternate_greetings');
+  d.alternate_greetings = strArr(d.alternate_greetings);
+  if (!Array.isArray(d.tags)) fixes.push('tags');
+  d.tags = strArr(d.tags);
+  if (!d.extensions || typeof d.extensions !== 'object' || Array.isArray(d.extensions)) { d.extensions = {}; fixes.push('extensions'); }
+  // 只有备用开场白、没有主开场白的卡：酒馆进去是一片白，用第一条备用顶上
+  if (!String(d.first_mes || '').trim() && d.alternate_greetings.length) {
+    d.first_mes = d.alternate_greetings.shift();
+    fixes.push('first_mes:用备用开场白补');
+  }
+  var b = d.character_book;
+  if (b && typeof b === 'object' && !Array.isArray(b) && Array.isArray(b.entries)) {
+    var nFix = 0;
+    b.entries = b.entries.filter(function (e) { return e && typeof e === 'object'; }).map(function (e, i) {
+      var out = {};
+      Object.keys(e).forEach(function (k) { out[k] = e[k]; });
+      var keys = strArr(e.keys);
+      var comment = String(e.comment || e.name || '').trim();
+      if (typeof e.id !== 'number') nFix++;
+      out.id = typeof e.id === 'number' ? e.id : i;
+      out.keys = keys;
+      out.secondary_keys = strArr(e.secondary_keys);
+      out.name = comment || keys[0] || ('条目 ' + (i + 1));
+      out.comment = comment || keys[0] || '';
+      out.content = typeof e.content === 'string' ? e.content : String(e.content === null || e.content === undefined ? '' : e.content);
+      out.constant = !!e.constant;
+      out.selective = !!e.selective;
+      out.insertion_order = typeof e.insertion_order === 'number' ? e.insertion_order : 100;
+      out.priority = typeof e.priority === 'number' ? e.priority : 10;
+      out.enabled = !(e.enabled === false || e.enabled === 0 || e.enabled === '0' || e.enabled === 'false');
+      out.position = (e.position === 'after_char' || String(e.position || '').toLowerCase().indexOf('after') >= 0)
+        ? 'after_char' : 'before_char';
+      out.case_sensitive = !!e.case_sensitive;
+      out.extensions = (e.extensions && typeof e.extensions === 'object' && !Array.isArray(e.extensions)) ? e.extensions : {};
+      return out;
+    });
+    if (nFix) fixes.push('世界书条目:' + nFix + ' 条补字段');
+    if (!String(b.name || '').trim()) b.name = d.name + ' 世界书';
+  } else if (b) {
+    delete d.character_book;
+    fixes.push('character_book:结构不对，已丢掉');
+  }
+  return fixes;
+}
+
 async function buildCardForItem(item) {
   var s = SITES[item.site];
   if (!s) throw new Error('未知来源 ' + item.site);
-  var detail = await s.detail(item);
+  chLog('info', 'import', '开始取卡《' + String(item.name || item.id) + '》', { site: item.site, id: item.id });
+  var doneDetail = chTimer('import', '取详情');
+  var detail;
+  try {
+    detail = await s.detail(item);
+  } catch (e) {
+    chLog('error', 'import', '取详情失败《' + String(item.name || item.id) + '》', errMsg(e));
+    throw e;
+  }
+  doneDetail({ fields: detail && typeof detail === 'object' ? Object.keys(detail).length : 0 });
   var mapped;
   if (item.site === 'missai') mapped = mapMissai(detail);
   else if (item.site === 'chub') mapped = mapChub(detail);
@@ -5433,12 +6007,26 @@ async function buildCardForItem(item) {
     }
   }
   applyPanelFence(mapped.card, mapped.meta);
+  chLog('info', 'map', '映射完成《' + String(mapped.card.data.name) + '》', {
+    site: item.site,
+    desc: String(mapped.card.data.description || '').length,
+    first: String(mapped.card.data.first_mes || '').length,
+    book: mapped.card.data.character_book && mapped.card.data.character_book.entries ? mapped.card.data.character_book.entries.length : 0,
+    imgs: (mapped.meta && mapped.meta.imageCount) || 0,
+    avatar: chShortUrl(mapped.meta && mapped.meta.avatarUrl, 80)
+  });
   // 正文插图落到本地图片库，并把卡里的地址换成本地路径（失败就保留外链，不影响建卡）
   if (cfg.localizeImages !== false) {
+    var doneLoc = chTimer('import', '图片本地化');
     try {
       var loc = await localizeCardImages(mapped.card, mapped);
       if (loc && loc.ok) log('图片已本地化 ' + loc.ok + ' 张' + (loc.fail ? ('，失败 ' + loc.fail + ' 张') : ''));
-    } catch (e) { warn('图片本地化失败（保留外链）', e); }
+      doneLoc({ ok: loc && loc.ok, fail: loc && loc.fail });
+      if (loc && loc.fail) chLog('warn', 'import', '有 ' + loc.fail + ' 张图没下下来（卡里保留外链）');
+    } catch (e) {
+      warn('图片本地化失败（保留外链）', e);
+      chLog('error', 'import', '图片本地化抛错（已保留外链继续建卡）', errMsg(e));
+    }
   }
   // 卡里盖一个来源标记：万一记录库被清（安卓 WebView 会），能凭它把记录重建回来
   try {
@@ -5456,6 +6044,14 @@ async function buildCardForItem(item) {
       if (mapped.meta && mapped.meta.avatarUrl) d0.extensions.cardharbor.avatarUrl = String(mapped.meta.avatarUrl);
     } catch (eAv) { /* ignore */ }
   } catch (e) { /* ignore */ }
+  // 交给宿主之前统一按 V2 规范整形（补字段、修类型、补世界书标题/优先级/位置）
+  try {
+    var fixes = stV2Shape(mapped.card);
+    if (fixes && fixes.length) chLog('info', 'shape', '按 V2 规范修正 ' + fixes.length + ' 处', fixes.slice(0, 6));
+  } catch (eShape) {
+    warn('卡片整形失败', eShape);
+    chLog('error', 'shape', '卡片整形抛错', errMsg(eShape));
+  }
   return mapped;
 }
 
@@ -5801,8 +6397,21 @@ async function importOne(item, opts) {
   var avatarBlob = null;
   async function avatar() {
     if (avatarBlob === null) {
-      avatarBlob = await fetchAvatar(mapped.meta.avatarUrl, mapped.meta.referer);
+      // 站点的「整卡 PNG」不一定存在（只有 V3 的卡、部分关闭导出的卡都是 403），
+      // 失败就依次退到卡内 icon 素材 / 列表封面，别直接掉到占位头像。
+      var tryList = [mapped.meta.avatarUrl].concat(mapped.meta.avatarFallbacks || []);
+      avatarBlob = null;
+      for (var ai = 0; ai < tryList.length && !avatarBlob; ai++) {
+        var au = String(tryList[ai] || '').trim();
+        if (!au) continue;
+        var doneAv = chTimer('avatar', '下载头像 #' + (ai + 1));
+        var ab = await fetchAvatar(au, mapped.meta.referer);
+        doneAv({ url: chShortUrl(au, 70), got: !!ab, bytes: ab ? ab.size : 0 });
+        if (!ab) chLog('warn', 'avatar', '头像候选 #' + (ai + 1) + ' 拿不到，换下一个', chShortUrl(au, 80));
+        if (ab) avatarBlob = ab;
+      }
       if (avatarBlob === undefined) avatarBlob = null;
+      if (!avatarBlob) chLog('error', 'avatar', '所有头像候选都失败，这张卡会没有头像', (mapped.meta.avatarFallbacks || []).length + 1 + ' 个候选');
     }
     return avatarBlob;
   }
@@ -5813,9 +6422,11 @@ async function importOne(item, opts) {
       putRecMerged(recFromMapped(item, mapped, avSame));
       out.ok = true; out.status = 'skip'; out.msg = '内容未变化，已跳过';
       out.avatar = avSame || null;
+      chLog('info', 'import', '跳过《' + out.name + '》：内容未变化');
       return out;
     }
     if (dup.kind === 'same') dup.kind = 'update'; // 旧映射版本：即使站点没改也重写一遍字段
+    chLog('debug', 'import', '去重判定 ' + dup.kind + '《' + out.name + '》');
 
     if (dup.kind === 'update') {
       var blobU = await avatar();
@@ -5864,8 +6475,12 @@ async function importOne(item, opts) {
     }
 
     var blob = await avatar();
-    var newAvatar = await bindAvatarFor(card, await createWithFallback(card, blob));
+    var doneCreate = chTimer('import', '建卡（createWithFallback）');
+    var createdAv = await createWithFallback(card, blob);
+    doneCreate({ avatar: createdAv ? String(createdAv).slice(0, 40) : '(空)', withBlob: !!blob });
+    var newAvatar = await bindAvatarFor(card, createdAv);
     if (!newAvatar) {
+      chLog('error', 'import', '卡建进去了但拿不到头像文件名', out.name);
       throw new Error('卡已经建进去了，但拿不到头像文件名（无法在记录里进入/编辑），这轮先不登记');
     }
     putRecMerged(recFromMapped(item, mapped, newAvatar));
@@ -5873,6 +6488,7 @@ async function importOne(item, opts) {
     out.ok = true; out.status = 'created'; out.avatar = newAvatar;
     out.msg = dup.kind === 'suspect' ? '名称/开场白相近但内容不同，作为新卡导入'
       : (dup.kind === 'content' ? '按你的要求重复导入了一张' : '已导入');
+    chLog('info', 'import', '导入完成《' + out.name + '》', { avatar: String(newAvatar).slice(0, 40), status: out.status });
     return out;
   } catch (e) {
     // 走到这里往往是“卡已经落库了，只是后续回读/校验/登记抛了错”。
@@ -5889,6 +6505,9 @@ async function importOne(item, opts) {
       } catch (eD) { /* 认领登记失败就按原错误返回 */ }
     }
     out.ok = false; out.status = 'error'; out.msg = errMsg(e);
+    chLog('error', 'import', '导入失败《' + String(out.name) + '》：' + out.msg, {
+      site: item.site, id: item.id
+    });
     return out;
   }
 }
@@ -6777,6 +7396,263 @@ function otherChMask() {
   return null;
 }
 
+// ------------------------------- 日志面板 / 自检 ---------------------------
+// 「设置 → 运行日志」：环形日志的可视化 + 一键导出 + 一键体检。
+// 体检会按 真实请求 → 详情 → 映射 → 图片 → 头像 的顺序跑一遍当前来源，逐步打勾/打叉。
+function chLogRow(r) {
+  var lv = r.lv || 'info';
+  return '<div class="ch-log-row ch-log-' + esc(lv) + '">'
+    + '<span class="ch-log-time">' + esc(chStamp(r.t).slice(0, 8)) + '</span>'
+    + '<span class="ch-log-tag">' + esc(r.tag) + '</span>'
+    + '<span class="ch-log-msg">' + esc(r.msg) + (r.data ? '<i class="ch-log-data"> ' + esc(r.data) + '</i>' : '') + '</span>'
+    + '</div>';
+}
+
+function chLogDownload() {
+  var text = chLogDump();
+  var d = new Date();
+  var name = 'card-harbor-log-' + d.getFullYear() + ch2(d.getMonth() + 1) + ch2(d.getDate()) + '-' + ch2(d.getHours()) + ch2(d.getMinutes()) + '.txt';
+  try {
+    var blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { try { a.remove(); URL.revokeObjectURL(url); } catch (e) { /* ignore */ } }, 1500);
+    flash('日志已导出：' + name, 3000, 'ok');
+  } catch (e) {
+    copyText(text);
+    flash('这个环境不能下载，已复制到剪贴板', 3000, 'warn');
+  }
+}
+
+function openLogPanel() {
+  if (otherChMask()) { flash('先把当前弹窗关掉再看日志', 2400, 'warn'); return Promise.resolve(); }
+  return new Promise(function (resolve) {
+    var mask = document.createElement('div');
+    mask.className = 'ch-mask ch-log-mask';
+    mask.innerHTML = ''
+      + '<div class="ch-log-panel" role="dialog" aria-modal="true">'
+      + '  <div class="ch-log-head">'
+      + '    <div class="ch-log-title">运行日志<span class="ch-ver">v' + VERSION + '</span></div>'
+      + '    <button class="ch-icon-btn" data-act="close" title="关闭">✕</button>'
+      + '  </div>'
+      + '  <div class="ch-log-tools">'
+      + '    <select class="ch-log-sel" data-act="lv">'
+      + '      <option value="debug">全部</option>'
+      + '      <option value="info">常规以上</option>'
+      + '      <option value="warn">只看警告</option>'
+      + '      <option value="error">只看错误</option>'
+      + '    </select>'
+      + '    <input class="ch-log-search" data-act="q" type="search" placeholder="搜关键字（域名 / 错误 / 卡名）" />'
+      + '    <label class="ch-log-prev"><input type="checkbox" data-act="prev" /> 含上次会话</label>'
+      + '  </div>'
+      + '  <div class="ch-log-body" data-act="body"></div>'
+      + '  <div class="ch-log-foot">'
+      + '    <button class="ch-btn ch-btn-mini" data-act="copy">复制全部</button>'
+      + '    <button class="ch-btn ch-btn-mini" data-act="save">导出 txt</button>'
+      + '    <button class="ch-btn ch-btn-mini ch-btn-ghost" data-act="clear">清空</button>'
+      + '    <button class="ch-btn ch-btn-mini ch-btn-primary" data-act="close">关闭</button>'
+      + '  </div>'
+      + '</div>';
+    document.body.appendChild(mask);
+
+    var body = mask.querySelector('[data-act="body"]');
+    var lvSel = mask.querySelector('[data-act="lv"]');
+    var qInp = mask.querySelector('[data-act="q"]');
+    var prevChk = mask.querySelector('[data-act="prev"]');
+    var alive = true;
+
+    function rowsFor() {
+      var lv = lvSel.value;
+      var q = String(qInp.value || '').trim().toLowerCase();
+      var out = [];
+      if (prevChk.checked && CHLOG.prev && CHLOG.prev.length) {
+        out.push('<div class="ch-log-sep">上次会话（末尾 ' + CHLOG.prev.length + ' 条）</div>');
+        CHLOG.prev.slice(-300).forEach(function (line) {
+          if (q && String(line).toLowerCase().indexOf(q) < 0) return;
+          out.push('<div class="ch-log-row"><span class="ch-log-msg">' + esc(line) + '</span></div>');
+        });
+        out.push('<div class="ch-log-sep">本次会话</div>');
+      }
+      CHLOG.buf.forEach(function (r) {
+        if (CHLOG_RANK[r.lv] < CHLOG_RANK[lv]) return;
+        if (q) {
+          var hay = (r.tag + ' ' + r.msg + ' ' + r.data).toLowerCase();
+          if (hay.indexOf(q) < 0) return;
+        }
+        out.push(chLogRow(r));
+      });
+      return out;
+    }
+
+    function paint(stick) {
+      if (!alive) return;
+      var rows = rowsFor();
+      body.innerHTML = rows.length ? rows.join('') : '<div class="ch-log-empty">还没有日志。做一次搜索或导入再回来看看。</div>';
+      if (stick !== false) body.scrollTop = body.scrollHeight;
+    }
+
+    function onRec() {
+      // 只看「新日志」不重排全表太麻烦，直接重画；日志量不大（页面里已限 1500 条）
+      if (!alive) return;
+      var nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+      paint(nearBottom);
+    }
+
+    function close() {
+      if (!alive) return;
+      alive = false;
+      var i = CHLOG.subs.indexOf(onRec);
+      if (i >= 0) CHLOG.subs.splice(i, 1);
+      document.removeEventListener('keydown', onKey);
+      mask.remove();
+      resolve();
+    }
+
+    function onKey(e) { if (e.key === 'Escape') close(); }
+
+    mask.addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('[data-act]') : null;
+      if (!b) { if (e.target === mask) close(); return; }
+      var act = b.getAttribute('data-act');
+      if (act === 'close') { close(); return; }
+      if (act === 'copy') { copyText(chLogDump()); flash('已复制全部日志', 2200, 'ok'); return; }
+      if (act === 'save') { chLogDownload(); return; }
+      if (act === 'clear') {
+        CHLOG.buf.length = 0;
+        CHLOG.prev = null;
+        try { localStorage.removeItem(CHLOG_KEY); } catch (e) { /* ignore */ }
+        paint();
+        flash('日志已清空', 2000, 'ok');
+      }
+    });
+    lvSel.addEventListener('change', function () { paint(false); });
+    qInp.addEventListener('input', function () { paint(false); });
+    prevChk.addEventListener('change', function () { paint(false); });
+    document.addEventListener('keydown', onKey);
+    CHLOG.subs.push(onRec);
+    paint();
+  });
+}
+
+// 一键体检：按「列表 → 详情 → 映射 → 正文图 → 头像」跑一遍当前来源，逐步报结果
+async function doSelfCheck() {
+  var srcId = cfg.source || 'missai';
+  var s = SITES[srcId];
+  if (!s) { flash('当前来源不可用', 2600, 'warn'); return; }
+  var lines = [];
+  function step(okFlag, label, detail) {
+    lines.push({ ok: okFlag, text: (okFlag ? '✔ ' : '✘ ') + label + (detail ? '：' + detail : '') });
+    chLog(okFlag ? 'info' : 'error', 'check', (okFlag ? '✔ ' : '✘ ') + label, detail || '');
+    flash((okFlag ? '✔ ' : '✘ ') + label, 2200, okFlag ? 'ok' : 'error');
+  }
+  if (!$('ch-log-info')) { /* 面板没挂上也照跑 */ }
+  var info = $('ch-log-info');
+  function showInfo(text) { if (info) info.textContent = text; }
+
+  flash('开始体检 ' + (s.label || srcId) + '…', 2600, 'info');
+  chLog('info', 'check', '==== 开始体检：' + (s.label || srcId) + ' ====', { version: VERSION, transport: cfg.transport, host: location.origin });
+
+  // 0. 环境
+  step(true, '环境', 'v' + VERSION + '　通道=' + cfg.transport + '　来源=' + (s.label || srcId));
+
+  // 1. 列表
+  var items = [];
+  try {
+    var t0 = Date.now();
+    var r = await s.list('all', 1, '', 5);
+    if (!r || !r.ok) step(false, '取列表', (r && r.error) || '失败');
+    else {
+      items = r.items || [];
+      step(items.length > 0, '取列表', items.length + ' 条　' + (Date.now() - t0) + 'ms　通道=' + (r.transport || '?'));
+    }
+  } catch (e) { step(false, '取列表', errMsg(e)); }
+
+  // 2. 详情
+  var detail = null, item = items[0];
+  if (item) {
+    try {
+      var t1 = Date.now();
+      detail = await s.detail(item);
+      step(!!detail, '取详情 #' + item.id, '《' + String((detail && (detail.name || (detail.data && detail.data.name))) || item.name) + '》　' + (Date.now() - t1) + 'ms');
+    } catch (e) { step(false, '取详情 #' + item.id, errMsg(e)); }
+  } else {
+    step(false, '取详情', '没有可用的列表项，跳过');
+  }
+
+  // 3. 映射 + 整形（图片本地化临时关掉，只验结构）
+  var mapped = null;
+  if (item && detail) {
+    try {
+      var keepLocal = cfg.localizeImages;
+      cfg.localizeImages = false;
+      try { mapped = await buildCardForItem(item); } finally { cfg.localizeImages = keepLocal; }
+      var cd = mapped.card.data;
+      var probs = contentShapeProblems(cd);
+      step(probs.length === 0, '映射成酒馆卡',
+        '名=' + String(cd.name).slice(0, 16) + '　正文' + String(cd.description || '').length + '字　开场' +
+        String(cd.first_mes || '').length + '字　世界书' +
+        (cd.character_book && cd.character_book.entries ? cd.character_book.entries.length : 0) + '条' +
+        (probs.length ? '　问题：' + probs.join('、') : ''));
+    } catch (e) { step(false, '映射成酒馆卡', errMsg(e)); }
+  }
+
+  // 4. 正文图
+  if (mapped) {
+    var src = String(mapped.card.data.description || '') + String(mapped.card.data.first_mes || '');
+    var m1 = src.match(/<img[^>]*src=["']([^"']+)["']/i) || src.match(/!\[[^\]]*\]\(([^)]+)\)/);
+    var imgUrl = m1 ? m1[1] : '';
+    if (!imgUrl) step(true, '正文图片', '这张卡正文没图，跳过');
+    else {
+      try {
+        var dl = await downloadImageOnce(imgUrl);
+        step(!!(dl && dl.b64), '正文图片', dl ? (dl.bytes + 'B　通道=' + dl.channel) : '下载失败　' + chShortUrl(imgUrl, 60));
+      } catch (e) { step(false, '正文图片', errMsg(e) + '　' + chShortUrl(imgUrl, 60)); }
+    }
+  }
+
+  // 5. 头像
+  if (mapped) {
+    var cands = [mapped.meta.avatarUrl].concat(mapped.meta.avatarFallbacks || []).filter(Boolean);
+    if (!cands.length) step(false, '头像', '没有任何候选地址');
+    else {
+      var got = null;
+      for (var i = 0; i < cands.length && !got; i++) {
+        try { got = await fetchAvatar(String(cands[i]), mapped.meta.referer); } catch (e) { got = null; }
+      }
+      step(!!got, '头像', got ? (got.size + 'B　候选 ' + cands.length + ' 个中第 1 个可用') : ('全部失败（' + cands.length + ' 个候选）'));
+    }
+  }
+
+  var okN = lines.filter(function (x) { return x.ok; }).length;
+  var head = '体检结果 ' + okN + '/' + lines.length + ' 项通过';
+  showInfo(head + '　（详细过程见日志）');
+  chLog(okN === lines.length ? 'info' : 'warn', 'check', '==== ' + head + ' ====');
+  await openLogPanel();
+}
+
+// 结构体检用：V2 卡必须有的东西 + 常见「能导入但聊不了」的坑
+function contentShapeProblems(d) {
+  var p = [];
+  if (!d) return ['没有 data'];
+  if (!String(d.name || '').trim()) p.push('无名字');
+  if (!String(d.description || '').trim()) p.push('正文为空');
+  if (!String(d.first_mes || '').trim() && !(d.alternate_greetings || []).length) p.push('没有开场白');
+  if (d.tags && !Array.isArray(d.tags)) p.push('tags 不是数组');
+  if (d.alternate_greetings && !Array.isArray(d.alternate_greetings)) p.push('备用开场白不是数组');
+  var b = d.character_book;
+  if (b && (!Array.isArray(b.entries))) p.push('世界书结构异常');
+  if (b && Array.isArray(b.entries)) {
+    var bad = b.entries.filter(function (e) { return !e || typeof e !== 'object' || !String(e.content || '').trim(); }).length;
+    if (bad) p.push(bad + ' 条世界书条目没内容');
+  }
+  return p;
+}
+
 function askConfirm(opts) {
   opts = opts || {};
   if (otherChMask()) {
@@ -6982,6 +7858,15 @@ var BROWSE_HTML = [
   '          <button class="ch-btn" id="ch-snap-export">导出快照</button>',
   '        </div>',
   '        <div class="ch-hint" id="ch-snap-info"></div>',
+  '      </div>',
+  '      <div class="ch-field"><label>运行日志 / 自检（出问题先看这里）</label>',
+  '        <div class="ch-row ch-row-wrap">',
+  '          <button class="ch-btn" id="ch-log-open">查看日志</button>',
+  '          <button class="ch-btn" id="ch-selftest">一键体检</button>',
+  '          <button class="ch-btn ch-btn-ghost" id="ch-log-export">导出日志</button>',
+  '          <button class="ch-btn ch-btn-ghost" id="ch-log-clear">清空日志</button>',
+  '        </div>',
+  '        <div class="ch-hint" id="ch-log-info">每次请求走了哪条通道、状态码、耗时都会记在这里。导入卡住 / 报错时，先「导出日志」。</div>',
   '      </div>',
   '      <div class="ch-row"><button class="ch-btn" id="ch-save">保存设置</button></div>',
   '    </section>',
@@ -7735,6 +8620,18 @@ function buildUI() {
   if ($('ch-snap-restore')) $('ch-snap-restore').addEventListener('click', function () { snapRestoreLatest().catch(function () {}); });
   if ($('ch-snap-export')) $('ch-snap-export').addEventListener('click', function () { doExportSnapshot().catch(function () {}); });
   $('ch-save').addEventListener('click', doSaveSettings);
+  if ($('ch-log-open')) $('ch-log-open').addEventListener('click', function () { openLogPanel(); });
+  if ($('ch-selftest')) $('ch-selftest').addEventListener('click', function () {
+    if (UI.busy) { flash('有任务在跑，等它结束再体检', 2600, 'warn'); return; }
+    doSelfCheck().catch(function (e) { chLog('error', 'check', '体检跑挂了', errMsg(e)); flash('体检出错：' + errMsg(e), 3600, 'error'); });
+  });
+  if ($('ch-log-export')) $('ch-log-export').addEventListener('click', chLogDownload);
+  if ($('ch-log-clear')) $('ch-log-clear').addEventListener('click', function () {
+    CHLOG.buf.length = 0;
+    CHLOG.prev = null;
+    try { localStorage.removeItem(CHLOG_KEY); } catch (e) { /* ignore */ }
+    flash('日志已清空', 2000, 'ok');
+  });
   if ($('ch-lib-copy')) $('ch-lib-copy').addEventListener('click', function () {
     var p = imgLibDiskPath() || ('/' + imgLibWebDir() + '/');
     copyText(p);
@@ -10021,7 +10918,7 @@ async function redownloadMissing(rec, mask, btn) {
       if (!url || url.charAt(0) === '/') { done++; continue; }
       var dl = await downloadImageBytes(url, { tries: 4 });
       if (!dl) { fail++; done++; showProgress(done, miss.length, '复查缺图 ' + done + ' / ' + miss.length); continue; }
-      var fmt = imgExtOf(url, dl.type);
+      var fmt = imgExtOf(url, dl.type, dl.b64);
       var name = libFileName(url, imgs.indexOf(im) + 1);
       var saved = await saveImageToLib(dl.b64, fmt, name);
       if (!saved.ok) saved = await saveImageToLib(dl.b64, fmt, name + '_' + String(Date.now()).slice(-5));
@@ -11042,6 +11939,31 @@ function mountSettingsEntry() {
 function boot() {
   ensureSettings();
   exposeDevHooks();
+  chLogRestore();
+  chLog('info', 'boot', '扩展启动 v' + VERSION, {
+    origin: (typeof location !== 'undefined' ? String(location.origin || '') : ''),
+    ua: (typeof navigator !== 'undefined' ? String(navigator.userAgent || '').slice(0, 120) : ''),
+    source: cfg.source, transport: cfg.transport, host: location.host
+  });
+  // 抓到未处理的异常也落一条：否则用户只会看到「转圈然后没了」
+  try {
+    if (!window.__chErrHooked) {
+      window.__chErrHooked = 1;
+      window.addEventListener('error', function (ev) {
+        try {
+          chLog('error', 'ui', '未捕获异常：' + String((ev && ev.message) || ''), {
+            file: chShortUrl(ev && ev.filename, 60), line: ev && ev.lineno, col: ev && ev.colno
+          });
+        } catch (e) { /* ignore */ }
+      });
+      window.addEventListener('unhandledrejection', function (ev) {
+        try {
+          var r = ev && ev.reason;
+          chLog('error', 'ui', '未处理的 Promise 拒绝：' + errMsg(r), r && r.stack ? String(r.stack).slice(0, 300) : '');
+        } catch (e) { /* ignore */ }
+      });
+    }
+  } catch (e) { /* ignore */ }
   // 读一次安装目录，图库页才能显示磁盘路径（拿不到就只显示酒馆内路径）
   resolveHostDirs().catch(function () {});
   buildUI();
@@ -11140,6 +12062,13 @@ try {
     mapChub: mapChub,
     mapMeimo: mapMeimo,
     mapRisu: mapRisu,
+    chLog: chLog,
+    chLogDump: chLogDump,
+    chLogLine: chLogLine,
+    CHLOG: CHLOG,
+    openLogPanel: openLogPanel,
+    doSelfCheck: doSelfCheck,
+    contentShapeProblems: contentShapeProblems,
     parseCardId: parseCardId,
     detectSiteFromLink: detectSiteFromLink,
     buildCardForItem: buildCardForItem,
@@ -11168,6 +12097,10 @@ try {
     getRecs: allRecs,
     meimoSite: meimo,
     risuSite: risu,
+    risuAssetMap: risuAssetMap,
+    risuFixImages: risuFixImages,
+    risuIconUrl: risuIconUrl,
+    stV2Shape: stV2Shape,
     chubSite: chub,
     missaiSite: missai,
     UI: UI,

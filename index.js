@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.8.5';
+var VERSION = '1.8.7';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次改了正文图片的处理（抽出地址、留 Markdown、写进 gallery），
 // 所以 1.6.3 只让蜜丝来源的卡按新规则重写一遍。
@@ -54,6 +54,9 @@ var DEFAULTS = {
   recPageSize: 50,
   recSort: 'updated',
   importConcurrency: 3,
+  // 单张卡导入的最长等待（秒）。图多的卡（CG 上百张）本身就要好几分钟，
+  // 但不能无限等：超过这个时间就判失败、队列继续往下走，免得整块面板被一张卡锁死。
+  importTimeout: 600,
   thumbProxy: true,
   skipConfirm: false,
   uiMode: 'settings',
@@ -217,7 +220,7 @@ var DB_FAILED_ONCE = false;
 var DB_KEY_IDB = 'card-harbor.db';
 
 function emptyDB() {
-  return { v: 1, items: {} };
+  return { v: 1, items: {}, trash: [] };
 }
 
 function readLSDB() {
@@ -333,11 +336,25 @@ async function initDB() {
   }
 }
 
+// 回收站里存的是卡身 JSON，可能几 MB。localStorage 只有 5MB 左右，
+// 写副本时如果整份塞进去会把正常的记录挤掉 —— 那就只存台账、不存卡身。
+function dbForLS() {
+  var s = JSON.stringify(DB);
+  if (s.length <= 1200000 || !Array.isArray(DB.trash) || !DB.trash.length) return s;
+  try {
+    var slim = JSON.parse(s);
+    slim.trash = [];
+    var out = JSON.stringify(slim);
+    if (out.length <= 2400000) return out;
+  } catch (e) { /* ignore */ }
+  return s;
+}
+
 function saveDB() {
   if (!DB) return;
   if (DB_BACKEND === 'idb' && DB_IDB) { scheduleDBWrite(); return; }
   try {
-    window.localStorage.setItem(DB_KEY, JSON.stringify(DB));
+    window.localStorage.setItem(DB_KEY, dbForLS());
   } catch (e) {
     warn('记录库写入失败（可能超出容量）', e);
     if (!DB_FAILED_ONCE) {
@@ -359,7 +376,7 @@ function flushDB() {
   if (DB_TIMER) { clearTimeout(DB_TIMER); DB_TIMER = null; }
   var snap = JSON.stringify(DB);
   if (snap.length < 1500000) {
-    try { window.localStorage.setItem(DB_KEY, snap); } catch (e) { /* ignore */ }
+    try { window.localStorage.setItem(DB_KEY, dbForLS()); } catch (e) { /* ignore */ }
   }
   return idbReq('readwrite', function (s) { return s.put(snap, DB_KEY_IDB); }).then(function () {
     return true;
@@ -4354,10 +4371,11 @@ function saveJob(items) {
   db.job = {
     at: Date.now(),
     items: (items || []).map(function (it) {
-      return { site: it.site, id: String(it.id), name: it.name || '', rev: it.rev || '' };
+      return { site: it.site, id: String(it.id), name: it.name || '', rev: it.rev || '', t: it.t || 0 };
     })
   };
   saveDB();
+  try { refreshJobBar(); } catch (e) { /* 面板还没建好 */ }
 }
 
 function dropJobItem(site, id) {
@@ -4368,12 +4386,339 @@ function dropJobItem(site, id) {
   });
   if (!db.job.items.length) delete db.job;
   saveDB();
+  try { refreshJobBar(); } catch (e) { /* 面板还没建好 */ }
 }
 
 function clearJob() {
   var db = loadDB();
   if (db.job) { delete db.job; saveDB(); }
+  try { refreshJobBar(); } catch (e) { /* 面板还没建好 */ }
 }
+
+// ------------------------------- 回收站 ------------------------------
+// 删卡 / 删记录 / 清空记录都是不可逆的，确认框只挡手滑、挡不住后悔。
+// 这里在真正删除之前把「记录快照 + 卡身 JSON + 这张卡用到的本地图片文件名」存进记录库，
+// 之后在记录页的「回收站」里可以恢复。上限 60 条 / 30 天，超了丢最早的条目
+// （只丢备份记录，图片文件不动，宁可占点空间也不误删）。
+var TRASH_MAX = 20;
+var TRASH_TTL = 30 * 24 * 3600 * 1000;
+var TRASH_REC_MAX = 128 * 1024;   // 单张卡身超过 128KB 就不存正文，只留台账
+
+function trashArr() {
+  var db = loadDB();
+  if (!Array.isArray(db.trash)) db.trash = [];
+  var cut = Date.now() - TRASH_TTL;
+  var before = db.trash.length;
+  while (db.trash.length && (db.trash.length > TRASH_MAX || (db.trash[db.trash.length - 1].at || 0) < cut)) db.trash.pop();
+  if (db.trash.length !== before) saveDB();
+  return db.trash;
+}
+
+function trashPut(entry) {
+  var arr = trashArr();
+  entry.tid = 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  entry.at = Date.now();
+  arr.unshift(entry);
+  while (arr.length > TRASH_MAX) arr.pop();
+  saveDB();
+  return entry.tid;
+}
+
+function trashFind(tid) {
+  var hit = null;
+  trashArr().forEach(function (t) { if (t.tid === tid) hit = t; });
+  return hit;
+}
+
+function trashDrop(tid) {
+  var db = loadDB();
+  db.trash = trashArr().filter(function (t) { return t.tid !== tid; });
+  saveDB();
+  return db.trash.length;
+}
+
+// 删除前备份一张卡：能读到卡就存卡身（恢复时能重建），读不到就只存台账。
+// imgs 记这张卡在本地图片库里的文件名，彻底删除时才拿来清文件。
+async function snapshotForDelete(rec) {
+  var out = {
+    kind: 'rec',
+    name: rec.name || '',
+    site: rec.site,
+    id: String(rec.id),
+    avatar: rec.avatar || '',
+    rec: JSON.parse(JSON.stringify(rec)),
+    imgs: []
+  };
+  if (!rec.avatar) return out;
+  try {
+    var full = await fetchCharacterFull(rec.avatar);
+    var d = full ? cardDataOf(full) : null;
+    if (!d) return out;
+    var card = { spec: 'chara_card_v2', data: d };
+    var raw = '';
+    try { raw = JSON.stringify(card); } catch (eS) { raw = ''; }
+    if (raw && raw.length > TRASH_REC_MAX) {
+      out.kind = 'rec';
+      out.tooBig = true;
+      return out;
+    }
+    out.kind = 'card';
+    out.card = card;
+    var list = [];
+    try { list = cardImageList(card, { meta: {} }) || []; } catch (eL) { list = []; }
+    var base = imgLibWebDir() + '/';
+    list.forEach(function (im) {
+      var s = String((im && im.url) || '');
+      var i = s.indexOf(base);
+      if (i >= 0) {
+        var f = s.slice(i + base.length).split('?')[0].split('#')[0];
+        if (f) out.imgs.push(f);
+      }
+    });
+  } catch (e) { /* 备份失败不拦删除 */ }
+  return out;
+}
+
+// 只存台账（不去拉卡身）：批量很大时用，避免几十次网络往返
+function plainTrashEntry(rec) {
+  return {
+    kind: 'rec',
+    name: rec.name || '',
+    site: rec.site,
+    id: String(rec.id),
+    avatar: rec.avatar || '',
+    rec: JSON.parse(JSON.stringify(rec)),
+    imgs: []
+  };
+}
+
+// 一次性给一批记录做备份（批量删除 / 清空记录用）
+// withCard=false 时不拉卡身，只存台账（记录太多时用，太慢）
+async function snapshotMany(recs, withCard) {
+  var made = [];
+  for (var i = 0; i < recs.length; i++) {
+    if (withCard === false) { made.push(plainTrashEntry(recs[i])); continue; }
+    try { made.push(await snapshotForDelete(recs[i])); } catch (e) { made.push(plainTrashEntry(recs[i])); }
+    if (i % 5 === 4) await sleep(0);
+  }
+  return made;
+}
+
+async function trashRestore(tid) {
+  var t = trashFind(tid);
+  if (!t) { flash('这条回收站记录已经不在了', 3000, 'warn'); return; }
+  var avatar = t.avatar || '';
+  var alive = false;
+  try {
+    alive = !!avatar && charsFromCtx().some(function (c) { return String(c && c.avatar) === String(avatar); });
+  } catch (eChk) { alive = false; }
+  var rebuilt = false;
+  if (!alive && t.card && t.card.data) {
+    try {
+      var av = await createWithFallback(t.card, null);
+      if (av) { avatar = av; rebuilt = true; }
+    } catch (e) {
+      flash('重建角色卡失败：' + errMsg(e), 4600, 'error');
+      return;
+    }
+  }
+  var rec = t.rec || {};
+  rec.avatar = avatar || '';
+  if (!rec.site || !rec.id) { rec.site = t.site; rec.id = String(t.id); }
+  rec.updatedAt = Date.now();
+  putRec(rec);
+  trashDrop(tid);
+  invalidateLibrary();
+  try { scheduleLibrarySync(400); } catch (eS) { /* ignore */ }
+  renderRecs(true);
+  var tail = rebuilt ? '（角色卡已重建，头像是占位图，可以再改）' : (alive ? '' : '（只恢复了台账，角色卡不在库里）');
+  flash('已恢复《' + (rec.name || t.name || '') + '》' + tail, 4600, 'success');
+}
+
+async function trashPurge(tid) {
+  var t = trashFind(tid);
+  if (!t) return;
+  var yes = await askConfirm({
+    title: '彻底删除这条备份？',
+    detailHtml: '《' + esc(t.name || '') + '》' + (t.imgs && t.imgs.length ? ('<br>它在本地图片库里的 ' + t.imgs.length + ' 张图也会一起删掉。') : '') + '<br>这一步不可恢复。',
+    okText: '彻底删除',
+    cancelText: '保留',
+    danger: true
+  });
+  if (!yes) return;
+  var n = 0;
+  var arr = (t.imgs || []).slice();
+  for (var i = 0; i < arr.length; i++) {
+    // eslint-disable-next-line no-await-in-loop
+    var ok = await deleteLibImage(imgLibWebDir() + '/' + arr[i]);
+    if (ok) { n++; try { dropThumb(arr[i]); } catch (eD) { /* ignore */ } }
+    if (i % 8 === 7) await sleep(0);
+  }
+  var left = trashDrop(tid);
+  renderTrash();
+  flash('已彻底删除' + (n ? ('，清掉 ' + n + ' 张本地图') : '') + (left ? '' : '，回收站已清空'), 3800, 'info');
+}
+
+// 回收站弹层：列出来给「恢复 / 彻底删除」
+function openTrash() {
+  var arr = trashArr();
+  var mask = el('div', 'ch-mask ch-mask-gallery');
+  var dlg = el('div', 'ch-dialog ch-dialog-gallery ch-dialog-trash');
+  var head = el('div', 'ch-dialog-title', '回收站（' + arr.length + '）');
+  var tip = el('div', 'ch-dialog-tip', '删除的角色卡和记录会先放这里，留 30 天或最多 ' + TRASH_MAX + ' 条。恢复角色卡时头像是占位图，正文和图片都在。');
+  var body = el('div', 'ch-trash-list');
+  body.id = 'ch-trash-list';
+  var foot = el('div', 'ch-gal-foot');
+  var close = el('button', 'ch-btn ch-btn-primary', '关闭');
+  close.addEventListener('click', function () { mask.remove(); });
+  foot.appendChild(close);
+  dlg.appendChild(head);
+  dlg.appendChild(tip);
+  dlg.appendChild(body);
+  dlg.appendChild(foot);
+  mask.appendChild(dlg);
+  document.body.appendChild(mask);
+  mask.addEventListener('click', function (e) { if (e.target === mask) mask.remove(); });
+  renderTrash();
+}
+
+function renderTrash() {
+  var box = $('ch-trash-list');
+  if (!box) return;
+  box.innerHTML = '';
+  var arr = trashArr();
+  if (!arr.length) {
+    box.appendChild(el('div', 'ch-empty', '回收站是空的'));
+    return;
+  }
+  arr.forEach(function (t) {
+    var row = el('div', 'ch-trash-row');
+    var main = el('div', 'ch-trash-main');
+    var nm = el('div', 'ch-trash-name', (t.kind === 'card' ? '🗂 ' : '📄 ') + (t.name || '(未命名)'));
+    var meta = el('div', 'ch-trash-meta', fmtTime(t.at) + ' · ' + (t.kind === 'card' ? '含卡身' : (t.tooBig ? '卡太大只存台账' : '仅台账')) + (t.imgs && t.imgs.length ? (' · 本地图 ' + t.imgs.length + ' 张') : ''));
+    main.appendChild(nm);
+    main.appendChild(meta);
+    var acts = el('div', 'ch-trash-acts');
+    var undo = el('button', 'ch-btn ch-btn-mini', '恢复');
+    undo.addEventListener('click', function () { undo.disabled = true; trashRestore(t.tid).catch(function () { undo.disabled = false; }); });
+    var del = el('button', 'ch-btn ch-btn-mini ch-btn-ghost ch-danger', '彻底删除');
+    del.addEventListener('click', function () { del.disabled = true; trashPurge(t.tid).catch(function () { del.disabled = false; }); });
+    acts.appendChild(undo);
+    acts.appendChild(del);
+    row.appendChild(main);
+    row.appendChild(acts);
+    box.appendChild(row);
+  });
+}
+
+// ------------------------------- 数据快照 ------------------------------
+// 记录库主要靠 IndexedDB，手机 WebView 有被系统清掉的历史。这里每天自动存一份
+// 完整记录快照（也在同一个 IDB 里，单独的 key），滚动保留 3 份，随时能恢复/导出。
+var SNAP_PREFIX = '__ch_snap_';
+var SNAP_KEEP = 3;
+var SNAP_EVERY = 24 * 3600 * 1000;
+
+async function snapKeys() {
+  if (DB_BACKEND !== 'idb' || !DB_IDB) return [];
+  try {
+    var keys = await idbReq('readonly', function (s) { return s.getAllKeys(); });
+    return (keys || []).map(String).filter(function (k) { return k.indexOf(SNAP_PREFIX) === 0; }).sort();
+  } catch (e) { return []; }
+}
+
+async function snapWrite(force) {
+  if (DB_BACKEND !== 'idb' || !DB_IDB) return '';
+  var db = loadDB();
+  var now = Date.now();
+  if (!force && now - (Number(db.snapAt) || 0) < SNAP_EVERY) return '';
+  var payload = { at: now, ver: VERSION, data: exportRecs() };
+  var key = SNAP_PREFIX + new Date(now).toISOString().slice(0, 10).replace(/-/g, '');
+  try {
+    await idbReq('readwrite', function (s) { return s.put(JSON.stringify(payload), key); });
+  } catch (e) {
+    warn('写快照失败', e);
+    return '';
+  }
+  db.snapAt = now;
+  saveDB();
+  try {
+    var keys = await snapKeys();
+    while (keys.length > SNAP_KEEP) {
+      var k = keys.shift();
+      await idbReq('readwrite', function (s) { return s.delete(k); });
+    }
+  } catch (e2) { /* ignore */ }
+  return key;
+}
+
+async function snapRead(key) {
+  try {
+    var raw = await idbReq('readonly', function (s) { return s.get(key); });
+    var obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return obj && obj.data ? obj : null;
+  } catch (e) { return null; }
+}
+
+async function snapRestoreLatest() {
+  var keys = await snapKeys();
+  if (!keys.length) { flash('还没有快照，先点「立即备份」', 3600, 'warn'); return; }
+  var latest = keys[keys.length - 1];
+  var snap = await snapRead(latest);
+  if (!snap) { flash('快照读不出来（可能已损坏）', 4000, 'error'); return; }
+  var n = Object.keys((snap.data && snap.data.items) || {}).length;
+  var yes = await askConfirm({
+    title: '用快照恢复记录库？',
+    detailHtml: '快照时间：' + esc(fmtTime(snap.at)) + '，含 <b>' + n + '</b> 条记录。<br>按「有则更新、没有则补上」的方式合并，不会删你现在的记录。',
+    okText: '恢复',
+    cancelText: '取消'
+  });
+  if (!yes) return;
+  var added = 0;
+  try { added = importRecs(snap.data, 'merge'); } catch (e) { flash('恢复失败：' + errMsg(e), 4200, 'error'); return; }
+  renderRecs(true);
+  try { scheduleLibrarySync(600); } catch (e2) { /* ignore */ }
+  flash('快照已恢复，合并进 ' + added + ' 条', 4200, 'success');
+}
+
+async function doSnapNow(btn) {
+  var old = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '备份中…'; }
+  var key = '';
+  try { key = await snapWrite(true); } catch (e) { /* ignore */ }
+  if (btn) { btn.disabled = false; btn.textContent = old || '立即备份'; }
+  if (key) flash('已备份快照（' + fmtTime(Date.now()) + '）', 3400, 'success');
+  else flash('备份失败：IndexedDB 不可用或写入被拒', 4200, 'error');
+  fillSnapInfo();
+}
+
+async function fillSnapInfo() {
+  var elx = $('ch-snap-info');
+  if (!elx) return;
+  var keys = await snapKeys();
+  var db = loadDB();
+  var last = Number(db.snapAt) || 0;
+  if (!keys.length) { elx.textContent = '还没有快照（每天自动存一份，最多留 3 份）'; return; }
+  elx.textContent = '共 ' + keys.length + ' 份快照 · 最近一次：' + (last ? fmtTime(last) : '未知') + ' · 恢复时按合并处理，不会删现有记录';
+}
+
+async function doExportSnapshot() {
+  var keys = await snapKeys();
+  if (!keys.length) { flash('还没有快照', 3000, 'warn'); return; }
+  var snap = await snapRead(keys[keys.length - 1]);
+  if (!snap) { flash('快照读不出来', 3000, 'error'); return; }
+  try {
+    var blob = new Blob([JSON.stringify(snap.data, null, 2)], { type: 'application/json' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = 'card-harbor-snapshot-' + new Date(snap.at).toISOString().slice(0, 10) + '.json';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 2000);
+    flash('快照已导出', 3000, 'success');
+  } catch (e) { flash('导出失败：' + errMsg(e), 3600, 'error'); }
+}
+
 
 // 断点续传重试前的保险：这张卡是不是上次已经导进去了？
 // 上次的失败很可能发生在“卡已落库 → 回读校验 → 登记记录”这一步，卡其实在库里。
@@ -4389,55 +4734,117 @@ async function claimJobItem(it) {
   return av;
 }
 
-async function resumeJob() {
+async function resumeJob(opt) {
+  opt = opt || {};
+  if (RESUME.running) return;
   var job = loadDB().job;
-  if (!job || !job.items || !job.items.length) return;
-  if (Date.now() - (job.at || 0) > 24 * 3600 * 1000) { clearJob(); flushDB(); return; }
-  if (UI.busy) { setTimeout(function () { resumeJob().catch(function () {}); }, 4000); return; }
+  if (!job || !job.items || !job.items.length) { refreshJobBar(); return; }
+  if (Date.now() - (job.at || 0) > 24 * 3600 * 1000) { clearJob(); flushDB(); refreshJobBar(); return; }
+  // 真的开始续传了就把时间戳刷新一次：否则「24 小时过期」是从入队那一刻算的，
+  // 用户隔天再打开，断点会被静默丢掉，看起来就像「导到一半的卡没了」。
+  job.at = Date.now();
+  saveDB();
+  if (IMP.running) {
+    // 手动批量导入在跑：等它跑完再说（手动点「继续」时也遵守，避免两条队列同时写卡）
+    if (opt.manual) flash('正在导入队列，等这批跑完再继续上次的断点', 3600, 'warn');
+    else setTimeout(function () { resumeJob().catch(function () {}); }, 4000);
+    refreshJobBar();
+    return;
+  }
+  if (UI.busy) {
+    // 以前这里无限每 4 秒重排一次，只要 UI.busy 卡住就永远重启续传。
+    // 现在最多等 15 次（约一分钟），之后就把断点留在提示条里，等用户自己点「继续」。
+    RESUME.wait = (RESUME.wait || 0) + 1;
+    if (RESUME.wait > 15 || opt.manual) {
+      RESUME.wait = 0;
+      refreshJobBar();
+      if (opt.manual) flash('别处还有操作在跑，稍后再点「继续」', 3200, 'warn');
+      return;
+    }
+    setTimeout(function () { resumeJob().catch(function () {}); }, 4000);
+    return;
+  }
   // 角色列表还没加载完就别开工：这时候查重会退回整库拉取，手机上很贵
-  if (!charsFromCtx().length && UI.resumeTries < 3) {
-    UI.resumeTries = (UI.resumeTries || 0) + 1;
+  if (!charsFromCtx().length && (RESUME.tries || 0) < 3) {
+    RESUME.tries = (RESUME.tries || 0) + 1;
     setTimeout(function () { resumeJob().catch(function () {}); }, 3000);
     return;
   }
+  RESUME.tries = 0;
+  RESUME.wait = 0;
+  RESUME.running = true;
+  RESUME.token = newToken();
+  var tk = RESUME.token;
   var total = job.items.length;
+  var ok = 0, bad = 0, stopped = false;
+  var t0 = Date.now(), curName = '', curDone = 0;
   UI.busy = true;
+  UI.busyAt = Date.now();
+  refreshJobBar();
   showProgress(0, total, '继续上次没导完的 ' + total + ' 张…');
-  var ok = 0, bad = 0;
+  // 每秒刷新一次「已用多久」：即使某张卡真的要导好几分钟，界面也在动，
+  // 用户能看出它没死、也知道该不该点停止。
+  var tick = setInterval(function () {
+    var sec = Math.round((Date.now() - t0) / 1000);
+    showProgress(curDone, total, '继续导入 ' + curDone + '/' + total + '：《' + (curName || '') + '》已用 ' + sec + 's（可点停止）');
+  }, 1000);
   try {
-    while (true) {
+    while (!tk.aborted) {
       var j = loadDB().job;
       if (!j || !j.items || !j.items.length) break;
       var it = j.items[0];
+      curName = it.name || '';
       var r = null;
       // 只在“真的没导成”时才重试：上一轮可能卡已落库、只是登记那一步抛了错，
       // 再导一遍就会多出一张同名同内容的卡。
       if (!getRec(it.site, it.id)) {
         try {
-          var reclaimed = await claimJobItem(it);
+          var reclaimed = await withAbort(claimJobItem(it), tk, 90 * 1000, '《' + curName + '》认领');
           if (reclaimed) r = { ok: true, status: 'skip', msg: '上次已经导入了这张，本次直接认领' };
-        } catch (eR) { /* 认领失败就走正常导入 */ }
+        } catch (eR) { /* 认领失败 / 超时就走正常导入 */ }
       }
-      if (!r) {
-        try { r = await importOne(it, { mode: 'skip' }); } catch (e) { r = { ok: false, msg: errMsg(e) }; }
+      if (!r && !tk.aborted) {
+        try {
+          r = await withAbort(importOne(it, { mode: 'skip' }), tk, importItemTimeoutMs(), '《' + curName + '》导入');
+        } catch (e) {
+          r = { ok: false, status: 'error', msg: errMsg(e) };
+        }
       }
-      if (r && r.ok) { ok++; dropJobItem(it.site, it.id); }
+      if (!r) { stopped = true; break; }   // 被「停止」打断
+      if (r.ok) { ok++; dropJobItem(it.site, it.id); }
       else {
         bad++;
         it.t = (it.t || 0) + 1;
         if (it.t >= 2) dropJobItem(it.site, it.id); else saveDB();
       }
       try { flushDB(); } catch (e2) { /* ignore */ }
-      var left = (loadDB().job && loadDB().job.items) ? loadDB().job.items.length : 0;
-      showProgress(total - left, total, '继续导入 ' + (total - left) + '/' + total + '：《' + (it.name || '') + '》');
+      var left = jobRemain();
+      curDone = Math.max(curDone, total - left);
+      showProgress(curDone, total, '继续导入 ' + curDone + '/' + total + '：《' + (it.name || '') + '》');
     }
-  } catch (e3) { /* ignore */ }
-  clearJob();
-  try { flushDB(); } catch (e4) { /* ignore */ }
-  UI.busy = false;
-  if (ok || bad) flash('上次没导完的已处理：成功 ' + ok + (bad ? ('，失败 ' + bad) : ''), 4600, bad ? 'warn' : 'success');
-  hideProgress(6000);
-  renderRecs();
+  } catch (e3) {
+    warn('断点续传异常退出', e3);
+  } finally {
+    if (tk.aborted) stopped = true;
+    clearInterval(tick);
+    RESUME.running = false;
+    RESUME.token = null;
+    UI.busy = false;
+    UI.busyAt = 0;
+    // 注意：这里不再无条件 clearJob()。剩下的（被停止 / 还没轮到）留在断点里，
+    // 提示条上能继续；全部处理完时 dropJobItem 已经把 job 删掉了。
+    try { flushDB(); } catch (e4) { /* ignore */ }
+    refreshJobBar();
+  }
+  var remain = jobRemain();
+  if (ok || bad) {
+    flash('上次没导完的已处理：成功 ' + ok + (bad ? ('，失败 ' + bad) : '') + (remain ? ('，还剩 ' + remain + ' 张') : ''), 5200, bad ? 'warn' : 'success');
+  } else if (!stopped && remain) {
+    flash('断点里还有 ' + remain + ' 张，点「继续」可以接着导', 4200, 'info');
+  }
+  if (stopped) flash('已停止续传，剩下 ' + remain + ' 张留在断点里', 4400, 'warn');
+  hideProgress(remain ? 2600 : 6000);
+  try { renderRecs(); } catch (e5) { /* ignore */ }
 }
 
 function formBodyOf(card) {
@@ -6170,6 +6577,10 @@ function showProgress(done, total, text) {
   var box = $('ch-progress');
   if (!box) return;
   box.hidden = false;
+  // 心跳：只要有进度在动，就刷新「忙」的时间戳，看门狗据此判断是真在干活还是卡死了
+  UI.busyAt = Date.now();
+  var stopBtn = $('ch-progress-stop');
+  if (stopBtn) stopBtn.hidden = !((typeof IMP !== 'undefined' && IMP && IMP.running) || (typeof RESUME !== 'undefined' && RESUME && RESUME.running));
   var pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
   var fill = $('ch-progress-fill');
   if (fill) fill.style.width = pct + '%';
@@ -6283,6 +6694,11 @@ var BROWSE_HTML = [
   '    <button class="ch-tab" data-tab="lib">图库</button>',
   '    <button class="ch-tab" data-tab="cfg">设置</button>',
   '  </div>',
+  '  <div class="ch-jobbar" id="ch-jobbar" hidden>',
+  '    <span class="ch-jobbar-text" id="ch-jobbar-text"></span>',
+  '    <button class="ch-btn ch-btn-mini" id="ch-job-resume">继续</button>',
+  '    <button class="ch-btn ch-btn-mini ch-btn-ghost" id="ch-job-drop">放弃</button>',
+  '  </div>',
   '  <div class="ch-body">',
   '    <section class="ch-pane" id="ch-pane-browse">',
   '      <div class="ch-row ch-row-tight">',
@@ -6348,6 +6764,7 @@ var BROWSE_HTML = [
   '          <button class="ch-btn ch-btn-ghost" id="ch-export">导出记录</button>',
   '          <button class="ch-btn ch-btn-ghost" id="ch-importfile">导入记录</button>',
   '          <button class="ch-btn ch-btn-ghost ch-danger" id="ch-clear">清空记录</button>',
+  '          <button class="ch-btn ch-btn-ghost" id="ch-trash">回收站</button>',
   '          <input type="file" id="ch-file" accept=".json,application/json" hidden />',
   '        </div>',
   '      </div>',
@@ -6379,6 +6796,7 @@ var BROWSE_HTML = [
   '      <div class="ch-field ch-field-inline"><label>检查完自动应用更新</label><input type="checkbox" id="ch-c-autoUpdate" /></div>',
   '      <div class="ch-field"><label>每页条数</label><input id="ch-c-pageSize" type="number" min="5" max="50" /></div>',
   '      <div class="ch-field"><label>头像最大边长（px）</label><input id="ch-c-avatarMax" type="number" min="256" max="2048" step="64" /></div>',
+  '      <div class="ch-field"><label>单卡导入超时（秒，图多的卡可以调大）</label><input id="ch-c-importTimeout" type="number" min="120" max="3600" step="60" /></div>',
   '      <div class="ch-field ch-field-inline"><label>导入时把正文插图存到本地图片库</label><input type="checkbox" id="ch-c-localizeImages" /></div>',
   '      <div class="ch-field ch-field-inline"><label>只记录带图的卡（仅头像的卡不写记录）</label><input type="checkbox" id="ch-c-recordOnlyWithImages" /></div>',
   '      <div class="ch-field ch-field-inline"><label>图库 / 小窗用静帧缩略（动图只显示第一帧，点开才是原图）</label><input type="checkbox" id="ch-c-staticThumbs" /></div>',
@@ -6388,6 +6806,14 @@ var BROWSE_HTML = [
   '      <div class="ch-field"><label>图片库子目录（user/images 下）</label><input id="ch-c-imgDir" placeholder="card-harbor" /></div>',
   '      <div class="ch-field ch-field-inline"><label>调试模式（把导卡 / 删图等写操作挂到 window.__cardHarborDev）</label><input type="checkbox" id="ch-c-debug" /></div>',
   '      <div class="ch-hint" id="ch-cfginfo"></div>',
+  '      <div class="ch-field"><label>记录库快照（每天自动一份，最多留 3 份）</label>',
+  '        <div class="ch-row ch-row-wrap">',
+  '          <button class="ch-btn" id="ch-snap-now">立即备份</button>',
+  '          <button class="ch-btn" id="ch-snap-restore">恢复最近快照</button>',
+  '          <button class="ch-btn" id="ch-snap-export">导出快照</button>',
+  '        </div>',
+  '        <div class="ch-hint" id="ch-snap-info"></div>',
+  '      </div>',
   '      <div class="ch-row"><button class="ch-btn" id="ch-save">保存设置</button></div>',
   '    </section>',
   '    <section class="ch-pane" id="ch-pane-lib" hidden>',
@@ -6403,11 +6829,14 @@ var BROWSE_HTML = [
   '      </div>',
   '    </section>',
   '  </div>',
-  '  <div class="ch-foot">',
-  '    <div class="ch-progress" id="ch-progress" hidden>',
-  '      <div class="ch-progress-track"><i id="ch-progress-fill"></i></div>',
+  '  <div class="ch-progress" id="ch-progress" hidden>',
+  '    <div class="ch-progress-track"><i id="ch-progress-fill"></i></div>',
+  '    <div class="ch-progress-row">',
   '      <div class="ch-progress-text" id="ch-progress-text"></div>',
+  '      <button class="ch-progress-stop" id="ch-progress-stop" type="button" hidden>停止</button>',
   '    </div>',
+  '  </div>',
+  '  <div class="ch-foot">',
   '    <div class="ch-foot-row">',
   '      <div id="ch-selinfo" class="ch-selinfo"></div>',
   '      <button class="ch-btn ch-btn-mini ch-btn-ghost" id="ch-sel-all">全选本页</button>',
@@ -7022,6 +7451,8 @@ function buildUI() {
     b.addEventListener('click', function () { switchTab(b.getAttribute('data-tab')); });
   });
   bindDrawerSwipe();
+  bindJobBar();
+  refreshJobBar();
 
   $('ch-source').addEventListener('change', function () {
     cfg.source = $('ch-source').value;
@@ -7123,6 +7554,10 @@ function buildUI() {
   $('ch-importfile').addEventListener('click', function () { $('ch-file').click(); });
   $('ch-file').addEventListener('change', doImportFile);
   $('ch-clear').addEventListener('click', doClear);
+  if ($('ch-trash')) $('ch-trash').addEventListener('click', openTrash);
+  if ($('ch-snap-now')) $('ch-snap-now').addEventListener('click', function () { doSnapNow(this); });
+  if ($('ch-snap-restore')) $('ch-snap-restore').addEventListener('click', function () { snapRestoreLatest().catch(function () {}); });
+  if ($('ch-snap-export')) $('ch-snap-export').addEventListener('click', function () { doExportSnapshot().catch(function () {}); });
   $('ch-save').addEventListener('click', doSaveSettings);
   if ($('ch-lib-copy')) $('ch-lib-copy').addEventListener('click', function () {
     var p = imgLibDiskPath() || ('/' + imgLibWebDir() + '/');
@@ -7266,6 +7701,7 @@ function switchTab(tab) {
     if (cfg.autoCheckOnOpen && !UI.pending.length) doCheckUpdates();
   }
   if (tab === 'cfg') fillSettings();
+  if (tab === 'cfg') { try { fillSnapInfo(); } catch (eSnap) { /* ignore */ } }
   if (tab === 'lib') renderLib();
   setTimeout(positionRail, 60);
   setTimeout(positionRail, 320);
@@ -7768,6 +8204,7 @@ async function importerOne(it) {
     return;
   }
   if (UI.busy) return;
+  if (RESUME.running) { flash('正在接着导上次没导完的卡，等它结束或点「停止」再导这张', 3600, 'warn'); return; }
   if (cfg.skipConfirm !== true) {
     var yes = await askConfirm({
       title: '确认导入这张卡？',
@@ -7779,6 +8216,7 @@ async function importerOne(it) {
     if (!yes) return;
   }
   UI.busy = true;
+  UI.busyAt = Date.now();
   var key = itemKey(it);
   UI.status[key] = { kind: 'busy', text: '导入中…' };
   refreshRowBadge(key);
@@ -7786,14 +8224,24 @@ async function importerOne(it) {
   updateSelInfo();
   showProgress(0, 1, '正在导入《' + it.name + '》…');
   setStatus('正在导入《' + it.name + '》…');
-  var r = await importOne(it, { mode: 'skip' });
+  var r;
+  try {
+    // 单张导入同样要有上限：图多的卡可能几分钟，但绝不无限等
+    r = await withAbort(importOne(it, { mode: 'skip' }), newToken(), importItemTimeoutMs(), '《' + it.name + '》导入');
+  } catch (eI) {
+    r = { ok: false, status: 'error', msg: errMsg(eI) };
+  } finally {
+    // 以前这里没有 finally：importOne 一抛异常，UI.busy 就永远是 true，
+    // 整块面板从那一刻起所有按钮都点不动，只能重启。
+    UI.busy = false;
+    UI.busyAt = 0;
+    setImportBtnBusy(false);
+    updateSelInfo();
+  }
   // 新建的卡已由 pushCtxChar 推进前端列表，不再整库刷新（手机上那是几秒的卡顿）
   UI.status[key] = r.ok
     ? { kind: r.status === 'skip' ? 'warn' : 'ok', text: r.msg }
     : { kind: 'err', text: '失败' };
-  UI.busy = false;
-  setImportBtnBusy(false);
-  updateSelInfo();
   refreshRowBadge(key);
   showProgress(1, 1, (r.ok ? '已完成：' : '失败：') + it.name + '　' + r.msg);
   setStatus(it.name + '：' + r.msg, r.ok ? '' : 'error');
@@ -7803,7 +8251,125 @@ async function importerOne(it) {
 }
 
 // 导入队列：正在导入时再点「导入选中」只会往队列里追加，按钮不锁死。
-var IMP = { running: false, queue: [], queued: {}, done: 0, stats: null };
+var IMP = { running: false, queue: [], queued: {}, done: 0, stats: null, cancel: false, token: null };
+// 断点续传的运行时状态（和 IMP 分开：续传和手动批量导入要互斥，不能同时跑）
+var RESUME = { running: false, token: null, wait: 0, tries: 0 };
+
+// --------------------------- 超时 / 可中断的执行壳 ---------------------------
+// 为什么要这层：以前一张卡导入是几十个 await 串起来的，任何一步不返回（图床卡住、
+// fetch 半挂、宿主接口不回）就会把整条队列永远挂在那里 —— 界面一直显示「正在导入…」，
+// UI.busy 永远为 true，其它操作全被挡掉，重启后断点续传又从头再挂一次。
+// 现在每一次「导入一张卡」都被包进下面这个壳里：要么正常返回，要么超时 / 手动停止，
+// 队列拿到失败结果继续往下走，绝不会无限期占着锁。
+function importItemTimeoutMs() {
+  var s = Number(cfg.importTimeout) || 600;
+  return Math.max(60, Math.min(3600, s)) * 1000;
+}
+
+function newToken() { return { aborted: false, fire: null }; }
+
+function abortToken(tk) {
+  if (!tk) return;
+  tk.aborted = true;
+  var f = tk.fire;
+  tk.fire = null;
+  if (f) { try { f(); } catch (e) { /* ignore */ } }
+}
+
+// 把 promise 包成「最多等 ms 毫秒、可被 token 立刻打断」的形式
+function withAbort(promise, token, ms, label) {
+  label = label || '操作';
+  return new Promise(function (resolve, reject) {
+    var finished = false;
+    var timer = null;
+    function fin(fn, v) {
+      if (finished) return;
+      finished = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (token && token.fire === kill) token.fire = null;
+      fn(v);
+    }
+    function kill() {
+      fin(reject, new Error(label + '已停止'));
+    }
+    if (token) {
+      if (token.aborted) { fin(reject, new Error(label + '已停止')); return; }
+      token.fire = kill;
+    }
+    if (ms > 0) timer = setTimeout(function () { fin(reject, new Error(label + '超时（' + Math.round(ms / 1000) + ' 秒没有返回）')); }, ms);
+    Promise.resolve(promise).then(function (v) { fin(resolve, v); }, function (e) { fin(reject, e); });
+  });
+}
+
+// 停止所有正在跑的导入（进度条上的「停止」按钮走这里）
+function stopImports() {
+  IMP.cancel = true;
+  abortToken(IMP.token);
+  abortToken(RESUME.token);
+  setStatus('正在停止导入…（当前这张会立刻中断，剩下的留在断点里）');
+  flash('已请求停止：当前这张立即中断，剩下的会留在「上次没导完」里', 4200, 'warn');
+}
+
+// 断点提示条：有没导完的卡就一直挂在底部，给「继续 / 放弃」两个出口
+function jobRemain() {
+  var j = loadDB().job;
+  return (j && j.items) ? j.items.length : 0;
+}
+
+function refreshJobBar() {
+  var bar = $('ch-jobbar');
+  if (!bar) return;
+  var n = jobRemain();
+  var busy = IMP.running || RESUME.running;
+  bar.hidden = !n || busy;      // 正在跑的时候不显示，进度条已经在报进度了
+  if (bar.hidden) return;
+  var txt = $('ch-jobbar-text');
+  if (txt) txt.textContent = '上次还有 ' + n + ' 张没导完';
+  var rs = $('ch-job-resume');
+  if (rs) { rs.disabled = busy; rs.textContent = '继续'; }
+}
+
+function bindJobBar() {
+  var bar = $('ch-jobbar');
+  if (!bar || bar.__chBound) return;
+  bar.__chBound = true;
+  var rs = $('ch-job-resume');
+  if (rs) rs.addEventListener('click', function () { resumeJob({ manual: true }).catch(function () {}); });
+  var dp = $('ch-job-drop');
+  if (dp) dp.addEventListener('click', async function () {
+    var n = jobRemain();
+    if (!n) { refreshJobBar(); return; }
+    var yes = await askConfirm({
+      title: '放弃这 ' + n + ' 张没导完的？',
+      detailHtml: '只会清掉断点记录，已经导入的卡和它们的图片都不动。',
+      okText: '放弃断点',
+      cancelText: '保留'
+    });
+    if (!yes) return;
+    clearJob();
+    try { await flushDB(); } catch (e) { /* ignore */ }
+    refreshJobBar();
+    flash('已清掉断点记录，可以重新导入', 3200, 'info');
+  });
+  var stopBtn = $('ch-progress-stop');
+  if (stopBtn) stopBtn.addEventListener('click', stopImports);
+}
+
+// UI.busy 看门狗：万一还有别的路径把「忙」锁住没解开（异常、宿主接口不回），
+// 超过 10 分钟没有任何进度就强制解锁，别让用户只能重启软件。
+function busyWatchdogTick() {
+  if (!UI.busy) { UI.busyAt = 0; return; }
+  if (!UI.busyAt) { UI.busyAt = Date.now(); return; }
+  if (Date.now() - UI.busyAt < 10 * 60 * 1000) return;
+  if (IMP.running || RESUME.running) { UI.busyAt = Date.now(); return; }   // 真在跑就续命
+  UI.busy = false;
+  UI.busyAt = 0;
+  try { setImportBtnBusy(false); } catch (e1) { /* ignore */ }
+  try { updateSelInfo(); } catch (e2) { /* ignore */ }
+  try { hideProgress(0); } catch (e3) { /* ignore */ }
+  log('watchdog：UI.busy 超过 10 分钟没有进展，已强制解锁');
+  flash('上一次操作像是卡住了，已自动解除锁定，可以直接重新导入', 6000, 'warn');
+}
 
 function impTotal() { return IMP.done + IMP.queue.length; }
 
@@ -7826,6 +8392,8 @@ async function importSelection() {
   if (!keys.length) { flash('先勾选要导入的卡片', 2600, 'warn'); return; }
   var items = keys.map(function (k) { return UI.itemMap[k]; }).filter(Boolean);
   if (!items.length) { flash('选中的卡片已不在列表里，请重新勾选', 2800, 'warn'); return; }
+  // 续传还在跑：这时候开新队列会和它抢同一份断点，也会同时往同一张卡写
+  if (RESUME.running) { flash('正在接着导上次没导完的卡，等它结束或点「停止」再导入', 3800, 'warn'); return; }
 
   // 正在导入：不打断，只是往队列尾巴追加（用户可以去翻下一页继续挑）
   if (IMP.running) {
@@ -7869,38 +8437,80 @@ async function importSelection() {
     IMP.queued[k] = 1;
     IMP.queue.push(it);
   });
+  // 上次还有没导完的：并进这次的队列。以前是直接 saveJob(新队列)，
+  // 等于把断点覆盖掉，那些卡就永久丢了。
+  var oldJob = loadDB().job;
+  var carry = 0;
+  if (oldJob && oldJob.items && oldJob.items.length) {
+    oldJob.items.forEach(function (j) {
+      var k = itemKey(j);
+      if (IMP.queued[k]) return;
+      IMP.queued[k] = 1;
+      IMP.queue.push({ site: j.site, id: String(j.id), name: j.name || '', rev: j.rev || '', t: j.t || 0 });
+      carry++;
+    });
+  }
   // 队列先落盘：中途退出/被杀，下次打开能接着导剩下的
   saveJob(IMP.queue);
   try { flushDB(); } catch (eJ) { /* ignore */ }
+  if (carry) log('本次导入顺带补上上次没导完的 ' + carry + ' 张');
   runImportQueue();
 }
 
 async function runImportQueue() {
   if (IMP.running) return;
+  if (RESUME.running) {
+    flash('正在接着导上次没导完的卡，等它结束或点「停止」再开始', 3600, 'warn');
+    return;
+  }
+  if (UI.busy) {
+    flash('还有别的操作在跑（检查更新 / 同步记录），等它跑完再导入', 3600, 'warn');
+    refreshJobBar();
+    return;
+  }
   IMP.running = true;
+  IMP.cancel = false;
+  IMP.token = newToken();
   UI.busy = true;
+  UI.busyAt = Date.now();
   IMP.done = 0;
   IMP.stats = { created: 0, updated: 0, skip: 0, error: 0 };
   syncImportBtn();
   updateSelInfo();
+  refreshJobBar();
   showProgress(0, impTotal(), '开始导入 ' + impTotal() + ' 张…');
   flash('开始导入 ' + impTotal() + ' 张卡（导入中可以继续挑，会排进队列）', 2600, 'info');
   // 先把角色库读一次进缓存，后面靠增量写入（registerCharCache）维持，不再每张卡整库重拉
   try { await library(true); } catch (e0) { /* 读不到就让 resolveDup 自己处理 */ }
   try {
-    while (IMP.queue.length) {
+    while (IMP.queue.length && !IMP.cancel) {
       var batch = IMP.queue.splice(0, IMP.queue.length);
       await importBatch(batch);
+      if (IMP.cancel) break;
       if (IMP.queue.length) flash('队列还有 ' + IMP.queue.length + ' 张，继续导…', 2400, 'info');
     }
+  } catch (eQ) {
+    warn('导入队列异常退出', eQ);
   } finally {
+    // 停止 / 异常时把没导的塞回断点，下次打开还能接着来，不会凭空消失
+    if (IMP.queue.length) { try { saveJob(IMP.queue); } catch (eS) { /* ignore */ } }
+    else { clearJob(); }
     IMP.running = false;
+    IMP.token = null;
+    IMP.cancel = false;
     UI.busy = false;
+    UI.busyAt = 0;
     syncImportBtn();
     setImportBtnBusy(false);
     updateSelInfo();
-    clearJob();
+    refreshJobBar();
     flushDB();
+  }
+  if (jobRemain()) {
+    setStatus('已停止：还有 ' + jobRemain() + ' 张没导完，可以从底部「继续」接着导', 'warn');
+    flash('已停止，剩下 ' + jobRemain() + ' 张留在断点里', 4600, 'warn');
+    hideProgress(3000);
+    return;
   }
   var healed = 0;
   try { healed = await healEmptyAvatars(); } catch (e3) { /* ignore */ }
@@ -7921,6 +8531,7 @@ async function importBatch(items) {
 
   async function worker() {
     while (true) {
+      if (IMP.cancel) return;
       var idx = cursor++;
       if (idx >= items.length) return;
       var it = items[idx];
@@ -7929,8 +8540,15 @@ async function importBatch(items) {
       refreshRowBadge(key);
       var r;
       try {
-        r = await importOne(it, { mode: 'skip' });
+        r = await withAbort(importOne(it, { mode: 'skip' }), IMP.token, importItemTimeoutMs(), '《' + (it.name || '') + '》导入');
       } catch (e1) {
+        if (IMP.cancel) {
+          // 手动停止：这张没导完，放回队列尾巴，退出前会被写进断点
+          IMP.queue.push(it);
+          UI.status[key] = { kind: 'warn', text: '已停止' };
+          refreshRowBadge(key);
+          return;
+        }
         r = { ok: false, status: 'error', msg: errMsg(e1) };
       }
       stats[r.status] = (stats[r.status] || 0) + 1;
@@ -9489,6 +10107,8 @@ async function deleteRecDialog(rec) {
   var delRecFlag = (v === 'rec' || v === 'all');
   var av2 = String(rec.avatar || '').trim();
   var chatN = 0;
+  // 真要删东西了：先备份到回收站（恢复时能重建卡）
+  if (delCard || delRecFlag) { try { trashPut(await snapshotForDelete(rec)); } catch (eT) { /* 备份失败不拦删除 */ } }
   try {
     if (av2 && delCard) {
       await deleteCharacter(av2, !delChats); // keepChats=true → 不连聊天一起删
@@ -9615,28 +10235,39 @@ async function deleteSelectedRecs() {
   var delChats = (v === 'chats' || v === 'cardchat' || v === 'all');
   var delRecFlag = (v === 'rec' || v === 'all');
   UI.busy = true;
+  UI.busyAt = Date.now();
   var done = 0, fail = 0, chatN = 0;
-  for (var i = 0; i < recs.length; i++) {
-    var r = recs[i];
-    var av = String(r.avatar || '').trim();
-    var bad = false;
-    if (av && delCard) {
-      try {
-        await deleteCharacter(av, !delChats); // keepChats=true → 不连聊天一起删
-        dropCharFromCtx(av);
-      } catch (e) {
-        bad = true;
-        log('批量删卡失败', r.name, errMsg(e));
+  try {
+    // 先把要删的这批备份进回收站（批量删除最容易误选）
+    try {
+      var backups = await snapshotMany(recs, recs.length <= 40);
+      backups.forEach(function (b) { if (b) trashPut(b); });
+    } catch (eB) { /* 备份失败不拦删除 */ }
+    for (var i = 0; i < recs.length; i++) {
+      var r = recs[i];
+      var av = String(r.avatar || '').trim();
+      var bad = false;
+      if (av && delCard) {
+        try {
+          await deleteCharacter(av, !delChats); // keepChats=true → 不连聊天一起删
+          dropCharFromCtx(av);
+        } catch (e) {
+          bad = true;
+          log('批量删卡失败', r.name, errMsg(e));
+        }
       }
+      if (av && delChats && !delCard) {
+        try { chatN += await deleteCharacterChats(av); } catch (e2) { bad = true; log('批量删聊天失败', r.name, errMsg(e2)); }
+      }
+      if (delRecFlag) delRec(r.site, r.id);
+      if (bad) fail++; else done++;
+      if (i % 10 === 0) await sleep(0);
     }
-    if (av && delChats && !delCard) {
-      try { chatN += await deleteCharacterChats(av); } catch (e2) { bad = true; log('批量删聊天失败', r.name, errMsg(e2)); }
-    }
-    if (delRecFlag) delRec(r.site, r.id);
-    if (bad) fail++; else done++;
-    if (i % 10 === 0) await sleep(0);
+  } finally {
+    // 同类的坑：中途抛错没 finally 的话，这一整块面板就永久「忙」，只能重启
+    UI.busy = false;
+    UI.busyAt = 0;
   }
-  UI.busy = false;
   REC.sel = {};
   flushDB();
   invalidateLibrary();
@@ -9652,27 +10283,32 @@ async function applyAllUpdates() {
   var recs = allRecs().filter(function (r) { return r.updateAvailable; });
   if (!recs.length) { flash('没有待更新的卡'); return; }
   UI.busy = true;
+  UI.busyAt = Date.now();
   var stat = $('ch-rec-status');
   var done = 0, failed = 0;
-  for (var i = 0; i < recs.length; i++) {
-    if (stat) stat.textContent = '更新 ' + (i + 1) + '/' + recs.length + '：《' + recs[i].name + '》';
-    try {
-      var found = await checkUpdateFor(recs[i]);
-      if (!found) {
-        delete recs[i].updateAvailable;
-        putRec(recs[i]);
-        done++;
-      } else {
-        await applyUpdate(found);
-        done++;
+  try {
+    for (var i = 0; i < recs.length; i++) {
+      if (stat) stat.textContent = '更新 ' + (i + 1) + '/' + recs.length + '：《' + recs[i].name + '》';
+      try {
+        var found = await checkUpdateFor(recs[i]);
+        if (!found) {
+          delete recs[i].updateAvailable;
+          putRec(recs[i]);
+          done++;
+        } else {
+          await applyUpdate(found);
+          done++;
+        }
+      } catch (e) {
+        failed++;
+        log('更新失败', recs[i].name, errMsg(e));
       }
-    } catch (e) {
-      failed++;
-      log('更新失败', recs[i].name, errMsg(e));
+      await sleep(160);
     }
-    await sleep(160);
+  } finally {
+    UI.busy = false;
+    UI.busyAt = 0;
   }
-  UI.busy = false;
   if (stat) stat.textContent = '更新完成：成功 ' + done + (failed ? ('，失败 ' + failed) : '');
   flash('更新完成：成功 ' + done + (failed ? ('，失败 ' + failed) : ''), 4000);
   renderRecs();
@@ -9749,27 +10385,32 @@ async function doCheckUpdates() {
   var recs = allRecs().filter(function (r) { return r.site !== 'local'; });
   if (!recs.length) { flash('没有站点记录可检查'); return; }
   UI.busy = true;
+  UI.busyAt = Date.now();
   var stat = $('ch-rec-status');
   UI.pending = [];
-  for (var i = 0; i < recs.length; i++) {
-    var rec = recs[i];
-    if (stat) stat.textContent = '检查更新 ' + (i + 1) + '/' + recs.length + '：《' + rec.name + '》';
-    try {
-      var found = await checkUpdateFor(rec);
-      if (found) {
-        rec.updateAvailable = true;
-        putRec(rec);
-        UI.pending.push(found);
-      } else if (rec.updateAvailable) {
-        delete rec.updateAvailable;
-        putRec(rec);
+  try {
+    for (var i = 0; i < recs.length; i++) {
+      var rec = recs[i];
+      if (stat) stat.textContent = '检查更新 ' + (i + 1) + '/' + recs.length + '：《' + rec.name + '》';
+      try {
+        var found = await checkUpdateFor(rec);
+        if (found) {
+          rec.updateAvailable = true;
+          putRec(rec);
+          UI.pending.push(found);
+        } else if (rec.updateAvailable) {
+          delete rec.updateAvailable;
+          putRec(rec);
+        }
+      } catch (e) {
+        log('检查失败', rec.name, errMsg(e));
       }
-    } catch (e) {
-      log('检查失败', rec.name, errMsg(e));
+      await sleep(120);
     }
-    await sleep(120);
+  } finally {
+    UI.busy = false;
+    UI.busyAt = 0;
   }
-  UI.busy = false;
   if (stat) stat.textContent = '检查完成：' + UI.pending.length + ' 张有更新';
   flash(UI.pending.length ? (UI.pending.length + ' 张卡可更新') : '全部都是最新的');
   renderRecs();
@@ -9850,8 +10491,22 @@ async function doClear() {
     danger: true
   });
   if (!yes) return;
+  // 清空前先整份备份进回收站：这是最容易被误点的一个按钮
+  UI.busy = true;
+  UI.busyAt = Date.now();
+  try {
+    var list = allRecs();
+    // 太大就不逐张拉卡身了，只存台账（卡本身还在角色库里，能重新扫描回来）
+    var allSnap = await snapshotMany(list, list.length <= 40);
+    allSnap.forEach(function (b) { if (b) trashPut(b); });
+  } catch (eB) {
+    /* 备份失败不拦清空 */
+  } finally {
+    UI.busy = false;
+    UI.busyAt = 0;
+  }
   clearRecs();
-  flash('记录已清空（角色卡本身没有动）');
+  flash('记录已清空（角色卡本身没有动，可在「回收站」里恢复记录）');
   renderRecs();
 }
 
@@ -9874,6 +10529,7 @@ function fillSettings() {
   setChk('ch-c-autoUpdate', cfg.autoUpdate);
   set('ch-c-pageSize', cfg.pageSize);
   set('ch-c-avatarMax', cfg.avatarMax);
+  set('ch-c-importTimeout', cfg.importTimeout || 600);
   setChk('ch-c-localizeImages', cfg.localizeImages !== false);
   setChk('ch-c-recordOnlyWithImages', cfg.recordOnlyWithImages !== false);
   setChk('ch-c-debug', String(cfg.debug) === '1');
@@ -9910,6 +10566,7 @@ function doSaveSettings() {
   cfg.autoUpdate = chk('ch-c-autoUpdate');
   cfg.pageSize = clamp(val('ch-c-pageSize'), 5, 50);
   cfg.avatarMax = clamp(val('ch-c-avatarMax'), 256, 2048);
+  cfg.importTimeout = clamp(val('ch-c-importTimeout') || 600, 120, 3600);
   cfg.localizeImages = chk('ch-c-localizeImages');
   cfg.recordOnlyWithImages = chk('ch-c-recordOnlyWithImages');
   cfg.debug = chk('ch-c-debug') ? '1' : '';
@@ -10161,8 +10818,17 @@ function boot() {
   }).catch(function (e) { warn('记录库初始化失败', e); });
   // IndexedDB 打开慢（手机上尤其）时也别等它：本地副本先补一遍
   setTimeout(function () { healEmptyAvatars().catch(function () {}); }, 1000);
-  // 上次批量导入没跑完（中途退出/被杀）：自动接着导剩下的
-  setTimeout(function () { resumeJob().catch(function () {}); }, 3600);
+  // 上次批量导入没跑完（中途退出/被杀）：延迟一点自动接着导剩下的。
+  // 注意这里只「尝试一次」：真正跑起来以后每一步都有超时，跑不动会自己收尾，
+  // 断点留在底部提示条里（继续 / 放弃），不会再出现「一开机就卡在续传上」。
+  setTimeout(function () { try { refreshJobBar(); } catch (e) { /* ignore */ } }, 1200);
+  // 每天自动存一份记录库快照（同一份 IndexedDB 里，单独 key，最多留 3 份）
+  setTimeout(function () { try { snapWrite(false).then(function () { fillSnapInfo(); }).catch(function () {}); } catch (e) { /* ignore */ } }, 9000);
+  setTimeout(function () { resumeJob().catch(function (eR) { warn('续传启动失败', eR); }); }, 3600);
+  // UI.busy 兜底解锁（每 30 秒看一眼，超过 10 分钟没进展就强制放锁）
+  if (!window.__chBusyDog) {
+    window.__chBusyDog = setInterval(function () { try { busyWatchdogTick(); } catch (e) { /* ignore */ } }, 30000);
+  }
   // 版本号在 manifest / 代码 / README 三处手写，加载时对一眼：
   // 对不上只 warn 不拦，方便发现「发版忘了同步」。
   try {

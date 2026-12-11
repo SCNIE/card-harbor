@@ -1027,11 +1027,27 @@ select#ch-rec-sort {
 
 
 /* ------------------------------ 正文图片查看器 ------------------------------ */
+/* 标题 + 提示 + 网格 + 动作条是一列 flex；以前网格写死 max-height:52vh、
+   动作条又不换行，窄屏上六个按钮挤成两行一个字，整块内容会顶出圆角框。
+   现在：网格吃掉剩余高度并自己滚，动作条换行成网格，永不出框。 */
 .ch-dialog-gallery {
   width: min(94vw, 560px);
   max-height: 86vh;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+
+.ch-dialog-gallery .ch-dialog-title {
+  flex: 0 0 auto;
+  margin-bottom: 6px;
+}
+
+.ch-dialog-gallery .ch-dialog-tip {
+  flex: 0 0 auto;
+  max-height: 4.6em;
+  overflow: auto;
+  margin-bottom: 2px;
 }
 
 .ch-gal {
@@ -1041,7 +1057,28 @@ select#ch-rec-sort {
   margin: 10px 0 12px;
   padding: 2px;
   overflow: auto;
-  max-height: 52vh;
+  flex: 1 1 auto;
+  min-height: 96px;
+  max-height: none;
+  align-content: start;
+}
+
+.ch-dialog-gallery .ch-dialog-actions {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ch-line, #333);
+}
+
+.ch-dialog-gallery .ch-dialog-actions .ch-btn {
+  flex: none;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ch-gal-item {

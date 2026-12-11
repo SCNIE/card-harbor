@@ -1,5 +1,15 @@
 # 角色卡仓库 · Card Harbor
 
+## 1.8.4
+
+- **图库弹层排版修好**：`.ch-dialog-gallery` 是 `max-height:86vh` 的 flex 列，网格却写死 `max-height:52vh`、动作条又不换行，底部最多六个按钮在窄屏被挤成一条，整块内容顶出圆角框。现在网格 `flex:1 1 auto; min-height:0` 自己滚，标题/提示不收缩，动作条改成 `auto-fit` 网格，按钮不外溢。
+- **图库里「删除图片」点了没反应**：`askConfirm` 开头有一条「已经有 `.ch-mask` 就直接返回 false」的守卫，而图库弹层本身就是 `.ch-mask`，于是「选图删除 / 清空本卡图片」的确认永远拿不到 true，函数一进门就 return。现在图库遮罩带 `ch-mask-gallery` 类，守卫只被「别的遮罩」挡住。
+- **不再导入没有头像的卡**：`createCharacter` 原来在 `ensureAvatarPng` 返回 null（动图解码失败、图床给的不是 PNG、下载被拦）时直接跳过 `avatar` 字段，宿主就建出一张没头像的卡。现在会退回「用卡名现场画一张 512×512 PNG」的占位头像（名字首字 + 名字散列出的渐变底），PNG 内嵌导入路径也同样兜底，绝不会出现空白头像。
+- **蜜丝 CG 不再只收几张**：真实卡的 CG 大多不写在 `<img src>` 里 —— 有的在 `customCSS` 的几百条 `background-image:url('…')`，有的在面板 `<script>` 的 `{ name:'纲手', img:'https://…' }` 数组，还有的在 `cgPrototype` / `extensions` 这种结构未知的字段。现在除原有的标签 / `url()` / Markdown 抽取，再叠一层「裸图片地址扫描」，并把 `mesExample`、`systemPrompt`、`postHistoryInstructions`、`scenario`、`summary`、`creatorComment`、世界书条目、`cgPrototype`、`extensions`、`quickCommands` 全部纳入。实测「CG 火影大世界」从 130 张提到 137 张，「国王游戏（CG）」80 张全收。
+- **相对地址不再丢图**：站点偶尔给 `/uploads/xxx.webp` 这种相对路径，直接扔给 `fetch` 会打到酒馆自己的源（必 404），头像和正文图都会丢。现在统一按站点 host 补成绝对地址，头像地址也一起规范化。
+- **头像不再混进图库、UI 素材不再混进 CG**：收集阶段就按「绝对地址 / 文件名 / 主名」三重比对面排除头像；再过滤 `favicon`、`logo`、`sprite`、`placeholder`、`loading`、`1x1` 这类站点素材，以及站点 `/assets/`、`/static/`、`/theme/`、`/ui/` 下的静态资源。
+- **旧卡会按新规则重导**：`MAP_VERSION.missai` 提到 1.8.4，之前导入过的蜜丝卡再点一次导入（或走更新）就会用新规则重算图片清单，不会因为「内容没变，已跳过」而一直停在几张图上。
+
 ## 1.8.3
 
 - **多行备用开场白不再被切碎**：删图 / 清空图片 / 补存图片写回卡里时，`alternate_greetings` 原来先 `join('\n')` 再按行拆，凡带换行的开场白（双语气泡、带 `<jh-load>` 的多段正文）会被拆成好几条独立开场白。现在程序内部一律传数组，只有编辑弹层的输入才按行拆；`tags` 同理，带逗号的标签不会被劈开。

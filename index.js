@@ -18,12 +18,12 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.8.3';
+var VERSION = '1.8.4';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次改了正文图片的处理（抽出地址、留 Markdown、写进 gallery），
 // 所以 1.6.3 只让蜜丝来源的卡按新规则重写一遍。
 var MAP_VERSION = {
-  missai: '1.6.4',
+  missai: '1.8.4',
   soulai: '1.5.0',
   chub: '1.5.0',
   meimo: '1.7.8',
@@ -2509,6 +2509,89 @@ function buildMissaiBook(worldbook, name) {
   return book;
 }
 
+// ---- 蜜丝图片收集 ---------------------------------------------------------
+// 真实数据里 CG 很少老老实实写成 <img src>：常见的是
+//   1) customCSS 里几百条 `kg-pic[id="su_d1"]{background-image:url('https://…')}`
+//   2) 面板 <script> 里的角色数组 `{ name:'纲手', img:'https://…' }`
+//   3) 世界书条目正文 / 简介里的裸链接
+// 只扫 <img>/url()/![]() 会漏掉其中一大半，于是「标题写 200 张 CG，导进来只剩几张」。
+// 这里补一条「裸地址扫描」，按扩展名兜底，把上面三种写法都收进来。
+var IMG_EXT_PATTERN = 'png|jpe?g|webp|gif|avif|bmp';
+var IMG_URL_SCAN_RE = new RegExp(
+  '(?:https?:)?\\/\\/[^\\s"\'\\\\<>()\\[\\]{}]+?\\.(?:' + IMG_EXT_PATTERN + ')(?:\\?[^\\s"\'\\\\<>()\\[\\]{}]*)?',
+  'gi'
+);
+// 站点自身的 UI 素材（图标 / logo / 占位图）不该进「这张卡的图」，
+// 这是「导入的图片跟卡没什么关系」的主要来源之一。
+var IMG_NOISE_RE = /(?:^|[\/_.-])(?:favicon|logo|sprite|placeholder|spinner|loader|loading|blank|pixel|1x1)(?:[.](?:png|jpe?g|webp|gif|avif|bmp))?$/i;
+var IMG_NOISE_PATH_RE = /\/(?:assets?|static|icons?|img\/ui)\/[^/]*(?:icon|logo|sprite|placeholder|loading)/i;
+
+// 站点给的地址经常是 /uploads/… 这种相对路径，直接交给 fetch 会打到酒馆自己的源上（必 404），
+// 头像是这样丢的，正文图也是这样丢的。
+function absSiteUrl(u, host) {
+  var s = String(u === undefined || u === null ? '' : u).trim().replace(/^['"\s]+|['"\s]+$/g, '');
+  if (!s) return '';
+  if (/^data:/i.test(s)) return s;
+  if (s.indexOf('//') === 0) return 'https:' + s;
+  if (/^https?:\/\//i.test(s)) return s;
+  if (!host) return s;
+  if (s.charAt(0) === '/') return 'https://' + host + s;
+  if (/^[\w.-]+\.[a-z]{2,}\//i.test(s)) return 'https://' + s;
+  return 'https://' + host + '/' + s.replace(/^\.?\//, '');
+}
+
+function urlFileStem(u) {
+  var s = String(u || '').split('#')[0].split('?')[0];
+  var base = s.split('/').pop() || '';
+  try { base = decodeURIComponent(base); } catch (e) { /* ignore */ }
+  return base.replace(/\.(?:png|jpe?g|webp|gif|avif|bmp)$/i, '').toLowerCase();
+}
+
+function isAvatarLike(u, avatarAbs) {
+  if (!u || !avatarAbs) return false;
+  if (u === avatarAbs) return true;
+  var a = urlFileStem(u);
+  var b = urlFileStem(avatarAbs);
+  return !!(a && b && a === b && a.length > 3);
+}
+
+// 从一个纯文本 / HTML / CSS / JS 片段里收图片地址（含裸链接）
+function scanImageUrls(text, host, kind, out, seen) {
+  var src = String(text === undefined || text === null ? '' : text);
+  if (!src) return out;
+  IMG_URL_SCAN_RE.lastIndex = 0;
+  var m;
+  while ((m = IMG_URL_SCAN_RE.exec(src)) !== null) {
+    var raw = m[0];
+    if (IMG_NOISE_RE.test(raw) || IMG_NOISE_PATH_RE.test(raw)) continue;
+    var u = absSiteUrl(raw, host);
+    if (!u || /^data:/i.test(u) || seen[u]) continue;
+    seen[u] = 1;
+    out.push({ url: u, alt: '', kind: kind || 'cg' });
+  }
+  return out;
+}
+
+// 把一个对象里所有字符串递归扫一遍（cgPrototype / extensions 这种结构事先不知道长什么样）
+function scanImageUrlsDeep(value, host, kind, out, seen, depth) {
+  depth = depth || 0;
+  if (value === null || value === undefined || depth > 4) return out;
+  if (typeof value === 'string') {
+    // 字符串里可能是一整段 JSON（嵌套一层），先当文本扫，够用
+    return scanImageUrls(value, host, kind, out, seen);
+  }
+  if (Array.isArray(value)) {
+    value.forEach(function (v) { scanImageUrlsDeep(v, host, kind, out, seen, depth + 1); });
+    return out;
+  }
+  if (typeof value === 'object') {
+    Object.keys(value).forEach(function (k) {
+      scanImageUrlsDeep(value[k], host, kind, out, seen, depth + 1);
+    });
+  }
+  return out;
+}
+
 function mapMissai(ch) {
   ch = ch || {};
   var rawDesc = String(ch.description || '');
@@ -2548,20 +2631,58 @@ function mapMissai(ch) {
   // 正文 / 开场白里的所有插图：先抄地址，再决定怎么落进卡里。
   // 面板卡靠 HTML 渲染，纯文本卡靠 Markdown，扩展的「图片」入口两边都能读。
   // 「动态CG200」那类卡会把整批 CG 塞进 customCSS 的 url() 和世界书条目里，
-  // 只扫正文会漏掉一大半，所以这两处也一起收。
+  // 只扫正文会漏掉一大半，所以这两处也一起收；面板 <script> 里的 `img:'…'` 数组、
+  // 以及 cgPrototype / extensions 这种结构未知的字段，靠裸地址扫描兜底。
+  var mhostEarly = String(cfg.missaiHost || 'missai.space').replace(/^https?:\/\//, '');
+  var avatarAbs = absSiteUrl(ch.avatarURL, mhostEarly);
   var wbRaw = Array.isArray(ch.worldbook) ? ch.worldbook : [];
-  var wbImgs = [];
+  var imgs = [];
+  var imgSeen = Object.create(null);
+  function acceptImg(im) {
+    if (!im) return;
+    var u = absSiteUrl(im.url, mhostEarly);
+    if (!u || /^data:/i.test(u)) return;
+    if (IMG_NOISE_RE.test(u) || IMG_NOISE_PATH_RE.test(u)) return;
+    // 站点自己的静态资源（logo / 主题图 / 前端图标）不是这张卡的内容
+    var siteRoot = 'https://' + mhostEarly;
+    if (mhostEarly && u.indexOf(siteRoot + '/') === 0) {
+      var sitePath = u.slice(siteRoot.length);
+      if (/^\/(?:assets?|static|theme|themes|ui|dist|images\/ui)\//i.test(sitePath)) return;
+    }
+    // 头像是头像，不进「这张卡的插图」：以前头像会跟着面板背景图一起被当成 CG。
+    if (isAvatarLike(u, avatarAbs)) return;
+    if (imgSeen[u]) return;
+    imgSeen[u] = 1;
+    imgs.push({ url: u, alt: String(im.alt || '').slice(0, 80), kind: im.kind || 'cg' });
+  }
+  function collectFromText(text, kind) {
+    var s = String(text === undefined || text === null ? '' : text);
+    if (!s) return;
+    extractImages(s).forEach(function (im) { acceptImg(im); });
+    var extra = [];
+    scanImageUrls(s, mhostEarly, kind || 'cg', extra, Object.create(null));
+    extra.forEach(acceptImg);
+  }
+  collectFromText(rawDesc, 'img');
+  collectFromText(rawFirst, 'img');
+  collectFromText(greetings.join('\n'), 'img');
+  collectFromText(customCss, 'cg');
+  collectFromText(ch.resolvedCustomCSS, 'cg');
+  collectFromText(ch.mesExample, 'img');
+  collectFromText(ch.systemPrompt, 'cg');
+  collectFromText(ch.postHistoryInstructions, 'cg');
+  collectFromText(ch.scenario, 'img');
+  collectFromText(summary, 'img');
+  collectFromText(ch.creatorComment, 'img');
   wbRaw.forEach(function (e) {
     if (!e) return;
-    extractImages(typeof e.content === 'string' ? e.content : '').forEach(function (u) { wbImgs.push(u.url); });
+    collectFromText(e.content, 'cg');
+    collectFromText(e.comment, 'cg');
   });
-  var imgs = uniqImages(
-    extractImages(rawDesc)
-      .concat(extractImages(rawFirst))
-      .concat(extractImages(greetings.join('\n')))
-      .concat(extractImages(customCss))
-      .concat(wbImgs.map(function (u) { return { url: u }; }))
-  );
+  var deepSeen = Object.create(null);
+  scanImageUrlsDeep(ch.cgPrototype, mhostEarly, 'cg', [], deepSeen).forEach(acceptImg);
+  scanImageUrlsDeep(ch.extensions, mhostEarly, 'cg', [], deepSeen).forEach(acceptImg);
+  scanImageUrlsDeep(ch.quickCommands, mhostEarly, 'cg', [], deepSeen).forEach(acceptImg);
   var inlineImgs = countInlineImages(rawDesc) + countInlineImages(rawFirst);
 
   // 没有 <script> 的静态图文面板：宿主要么把它当纯文本转义（看不到图），
@@ -2640,7 +2761,7 @@ function mapMissai(ch) {
     missai: {
       characterID: cid,
       url: cid ? ('https://' + mhost + '/profile?id=' + cid) : '',
-      avatarURL: ch.avatarURL || '',
+      avatarURL: avatarAbs || '',
       authorName: creator,
       authorID: ch.authorID || 0,
       genderOrientation: ch.genderOrientation || '',
@@ -2728,7 +2849,7 @@ function mapMissai(ch) {
       firstMesSource: source,
       hasBook: !!book,
       imgCount: imgs.length,
-      avatarUrl: ch.avatarURL || '',
+      avatarUrl: avatarAbs || '',
       referer: mhost ? ('https://' + mhost + '/') : '',
       note: ''
     }
@@ -3623,6 +3744,46 @@ async function ensureAvatarPng(blob) {
   return null;
 }
 
+// 站点头像（尤其动图）拿不到 / 解不出来的时候，不能让宿主「建一张没有头像的卡」：
+// 没头像的卡在原生列表里是一格空白，聊天窗也认不到，看着就像导入失败。
+// 这里用卡名现场画一张 512×512 的 PNG（首字 + 由名字散列出的渐变底色），
+// 保证 avatar 字段永远有真 PNG 可传。
+var PLACEHOLDER_AVATAR_CACHE = {};
+async function makePlaceholderAvatar(name) {
+  var label = String(name || '').trim();
+  var initial = label ? label.charAt(0) : '?';
+  var key = initial + '|' + label;
+  if (PLACEHOLDER_AVATAR_CACHE[key]) return PLACEHOLDER_AVATAR_CACHE[key];
+  try {
+    var size = 512;
+    var canvas = document.createElement('canvas');
+    if (!canvas || typeof canvas.getContext !== 'function') return null;
+    canvas.width = size;
+    canvas.height = size;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    var h = 0;
+    try { h = parseInt(hash32(label || initial), 16) || 0; } catch (eH) { h = 0; }
+    var hue = h % 360;
+    var g = ctx.createLinearGradient(0, 0, size, size);
+    g.addColorStop(0, 'hsl(' + hue + ', 44%, 36%)');
+    g.addColorStop(1, 'hsl(' + ((hue + 46) % 360) + ', 48%, 20%)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = 'rgba(255, 255, 255, .94)';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '600 ' + Math.round(size * 0.42) + 'px system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+    ctx.fillText(initial, size / 2, size * 0.53);
+    var blob = await canvasToPngBlob(canvas);
+    if (blob && await blobIsStaticPng(blob)) {
+      PLACEHOLDER_AVATAR_CACHE[key] = blob;
+      return blob;
+    }
+  } catch (e) { /* ignore */ }
+  return null;
+}
+
 // 列表封面小图：站点原图动辄 70~250KB，一页 50 张就是 5MB+，手机端又慢又卡。
 // 默认走图片代理要 320px 的 webp（约 18KB/张），代理挂了再回退原图。
 function coverThumbUrl(url, w) {
@@ -4312,8 +4473,14 @@ function formBodyOf(card) {
 
 async function createCharacter(card, avatarBlob) {
   var fd = formBodyOf(card);
-  avatarBlob = await ensureAvatarPng(avatarBlob);
-  if (avatarBlob) fd.append('avatar', avatarBlob, 'avatar.png');
+  var png = await ensureAvatarPng(avatarBlob);
+  if (!png) {
+    // 原图是动图 / 图床给的不是 PNG：以前这里直接跳过 avatar，
+    // 宿主就会建出一张没有头像的卡（原生列表一格空白、聊天窗认不到）。
+    if (avatarBlob) warn('头像不是可用的静态 PNG，改用名字生成的占位头像');
+    png = await makePlaceholderAvatar((card && card.data && card.data.name) || '');
+  }
+  if (png) fd.append('avatar', png, 'avatar.png');
   var res = await fetch('/api/characters/create', { method: 'POST', headers: formHeaders(), body: fd });
   if (!res.ok) throw new Error('创建失败 HTTP ' + res.status);
   var txt = (await res.text()).trim();
@@ -4454,6 +4621,8 @@ function embedCardInPng(pngBuf, card) {
 
 async function importPngFallback(card, avatarBlob, animatedBlob) {
   var pngBlob = animatedBlob || await ensureAvatarPng(avatarBlob);
+  // 没有可用头像时别落一张 1x1 透明图（原生列表里就是一块空白），改用占位头像
+  if (!pngBlob) pngBlob = await makePlaceholderAvatar((card && card.data && card.data.name) || '');
   var pngBuf = pngBlob ? await pngBlob.arrayBuffer() : null;
   var merged = embedCardInPng(pngBuf, card);
   var blob = new Blob([merged], { type: 'image/png' });
@@ -6026,9 +6195,21 @@ function hideProgress(delay) {
 }
 
 // 导入前的确认弹层：返回 Promise<boolean>
+// 只有在「别的遮罩已经开着」时才拒绝再开一层（防止重复弹窗）。
+// 图库弹层自己也是 .ch-mask，不能把它算进去 —— 以前就是这么判的，
+// 结果图库里点「选图删除 / 清空本卡图片」永远拿到 false，看着就是「点了没反应」。
+function otherChMask() {
+  var list = document.querySelectorAll('.ch-mask');
+  for (var i = 0; i < list.length; i++) {
+    var m = list[i];
+    if (!m || !m.classList || !m.classList.contains('ch-mask-gallery')) return m;
+  }
+  return null;
+}
+
 function askConfirm(opts) {
   opts = opts || {};
-  if (document.querySelector('.ch-mask')) return Promise.resolve(false);
+  if (otherChMask()) return Promise.resolve(false);
   return new Promise(function (resolve) {
     var mask = document.createElement('div');
     mask.className = 'ch-mask' + (opts.danger === true ? ' ch-mask-danger' : '');
@@ -8467,7 +8648,7 @@ async function openGalleryDialog(rec) {
   var title = (d && d.name) || rec.name || '(未命名)';
 
   var mask = document.createElement('div');
-  mask.className = 'ch-mask';
+  mask.className = 'ch-mask ch-mask-gallery';
   var dlg = el('div', 'ch-dialog ch-dialog-gallery');
   dlg.setAttribute('role', 'dialog');
   dlg.setAttribute('aria-modal', 'true');
@@ -9947,6 +10128,11 @@ try {
     jsonToCard: jsonToCard,
     cardImageList: cardImageList,
     extractImages: extractImages,
+    scanImageUrls: scanImageUrls,
+    scanImageUrlsDeep: scanImageUrlsDeep,
+    absSiteUrl: absSiteUrl,
+    isAvatarLike: isAvatarLike,
+    makePlaceholderAvatar: makePlaceholderAvatar,
     countInlineImages: countInlineImages,
     imageBlock: imageBlock,
     htmlToText: htmlToText,

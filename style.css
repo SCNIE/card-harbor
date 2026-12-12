@@ -1950,3 +1950,62 @@ select#ch-rec-sort {
   .ch-log-panel{height:92vh;width:100%}
   .ch-log-sel,.ch-log-search{font-size:12px}
 }
+
+/* --------------- 删卡 / 图库分开删（1.9.8） --------------- */
+/* 删卡弹窗里的勾选项：默认不勾，字号跟正文一致，别看着像警告 */
+.ch-dialog-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 2px 2px;
+  font-size: 13px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.ch-dialog-check input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  accent-color: var(--ch-accent);
+}
+
+.ch-dialog-check-note {
+  margin: 4px 2px 8px 25px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--ch-dim);
+}
+
+/* 图库里「已删角色卡保留的图片」这一段的标题 */
+.ch-lib-sec {
+  margin: 14px 2px 6px;
+  font-size: 12px;
+  color: var(--ch-dim);
+  letter-spacing: .02em;
+}
+
+.ch-orphan-row {
+  border-style: dashed;
+}
+
+.ch-orphan-row .ch-orphan-tip {
+  font-size: 11px;
+  opacity: .8;
+}
+
+.ch-card-acts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-left: auto;
+  flex: none;
+}
+
+@media (max-width: 480px) {
+  .ch-card-acts .ch-btn-mini {
+    padding: 4px 8px;
+    font-size: 11.5px;
+    min-height: 30px;
+  }
+}

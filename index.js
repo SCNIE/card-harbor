@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.9.7';
+var VERSION = '1.9.8';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次改了正文图片的处理（抽出地址、留 Markdown、写进 gallery），
 // 所以 1.6.3 只让蜜丝来源的卡按新规则重写一遍。
@@ -325,7 +325,7 @@ var DB_FAILED_ONCE = false;
 var DB_KEY_IDB = 'card-harbor.db';
 
 function emptyDB() {
-  return { v: 1, items: {}, trash: [] };
+  return { v: 1, items: {}, trash: [], orphans: [] };
 }
 
 function readLSDB() {
@@ -421,6 +421,15 @@ async function initDB() {
         if (tt > mt) { DB.items[k] = theirs; merged++; }
       });
       DB.v = Math.max(Number(DB.v) || 1, Number(stored.v) || 1);
+      // 「已删卡保留的图片」也要合并：它是独立于记录的一条数据，只按条合并 items 会把它丢掉
+      if (Array.isArray(stored.orphans) && stored.orphans.length) {
+        if (!Array.isArray(DB.orphans)) DB.orphans = [];
+        var haveO = {};
+        DB.orphans.forEach(function (o) { if (o && o.key) haveO[o.key] = 1; });
+        stored.orphans.forEach(function (o) {
+          if (o && o.key && !haveO[o.key]) { DB.orphans.push(o); haveO[o.key] = 1; merged++; }
+        });
+      }
       if (merged) {
         scheduleDBWrite();
         log('记录库与 IndexedDB 合并：补进 ' + merged + ' 条');
@@ -4782,6 +4791,9 @@ function putRecMerged(rec, opts) {
     return null;
   }
   var done = putRec(rec);
+  // 这张卡又回来了（重新导入 / 重新登记）：图库里那条「已删卡保留」就该撤掉，
+  // 否则同一批图会在图库里出现两次。
+  try { dropOrphan(orphanKeyOf(rec.site, rec.id)); } catch (eO) { /* ignore */ }
   chLog('info', 'rec', '写入记录：' + String(rec.site) + ' · 《' + String(rec.name || rec.id) + '》', {
     site: rec.site, id: rec.id, avatar: rec.avatar || '', imgCount: rec.imgCount || 0, force: !!o.force
   });
@@ -5208,10 +5220,13 @@ async function trashRestore(tid) {
   if (!rec.site || !rec.id) { rec.site = t.site; rec.id = String(t.id); }
   rec.updatedAt = Date.now();
   putRec(rec);
+  // 恢复回来后这些图又归这张卡了，图库里那一组「已删卡保留」要撤掉，否则会重复出现
+  try { dropOrphan(orphanKeyOf(rec.site, rec.id)); } catch (eO) { /* ignore */ }
   trashDrop(tid);
   invalidateLibrary();
   try { scheduleLibrarySync(400); } catch (eS) { /* ignore */ }
   renderRecs(true);
+  try { renderLib(); } catch (eL) { /* ignore */ }
   var tail = rebuilt ? '（角色卡已重建，头像是占位图，可以再改）' : (alive ? '' : '（只恢复了台账，角色卡不在库里）');
   flash('已恢复《' + (rec.name || t.name || '') + '》' + tail, 4600, 'success');
 }
@@ -5231,8 +5246,17 @@ async function trashPurge(tid) {
   var arr = (t.imgs || []).slice();
   // 同一个本地文件可能还被别的卡用着（文件名按原图地址去重），这种就不删，免得连累人家
   var shared = sharedLibStems('');
+  // 也被「已删卡保留」的那几组引用着：那是用户特意留下的图库，这里也不动
+  var inOrphan = Object.create(null);
+  loadOrphans().forEach(function (o) {
+    ((o && o.images) || []).forEach(function (im) {
+      var st = libStemOf((im && (im.url || im.local)) || '');
+      if (st) inOrphan[st] = 1;
+    });
+  });
   for (var i = 0; i < arr.length; i++) {
-    if (shared[libStemOf(arr[i])]) { kept++; continue; }
+    var st0 = libStemOf(arr[i]);
+    if (shared[st0] || inOrphan[st0]) { kept++; continue; }
     // eslint-disable-next-line no-await-in-loop
     var ok = await deleteLibImage(imgLibWebDir() + '/' + arr[i]);
     if (ok) { n++; try { dropThumb(arr[i]); } catch (eD) { /* ignore */ } }
@@ -10092,18 +10116,35 @@ function askChoice(opts) {
       return '<button class="ch-btn ' + (b.kind === 'danger' ? 'ch-danger' : (b.kind === 'primary' ? 'ch-btn-primary' : 'ch-btn-ghost'))
         + '" data-idx="' + i + '">' + esc(b.label) + '</button>';
     }).join('');
+    // 可选勾选项（删卡时问「要不要连图库一起删」）：默认不勾，
+    // 勾选状态跟着按钮结果一起返回，老调用不传就还是返回原来的值。
+    var chk = opts.checkbox || null;
+    var chkHtml = chk
+      ? ('<label class="ch-dialog-check">'
+        + '<input type="checkbox" data-chk="1"' + (chk.checked ? ' checked' : '') + '>'
+        + '<span>' + esc(chk.label || '') + '</span></label>'
+        + (chk.note ? ('<div class="ch-dialog-check-note">' + esc(chk.note) + '</div>') : ''))
+      : '';
     mask.innerHTML = ''
       + '<div class="ch-dialog" role="dialog" aria-modal="true">'
       + '  <div class="ch-dialog-title">' + esc(opts.title || '请选择') + '</div>'
       + '  <div class="ch-dialog-detail">' + (opts.detailHtml || esc(opts.detail || '')) + '</div>'
+      + chkHtml
       + '  <div class="ch-dialog-actions ch-dialog-actions-col">' + btns + '</div>'
       + '</div>';
     var done = false;
+    function checkedNow() {
+      if (!chk) return false;
+      var c = mask.querySelector ? mask.querySelector('input[type="checkbox"]') : null;
+      return !!(c && c.checked);
+    }
     function close(v) {
       if (done) return;
       done = true;
+      var isChecked = checkedNow();
       mask.remove();
-      resolve(v);
+      // 有勾选项时返回 { value, checked }；没勾选项保持原来的「直接返回值」
+      resolve(chk ? { value: v, checked: isChecked } : v);
     }
     mask.addEventListener('click', function (e) {
       if (e.target === mask) { close(null); return; }
@@ -10387,14 +10428,93 @@ function renderLib() {
   var pend = recs.filter(libPending);
   renderLibStatus();
   list.innerHTML = '';
-  if (!known.length) {
+  var orphans = loadOrphans().slice().sort(function (a, b) { return (b.at || 0) - (a.at || 0); });
+  if (!known.length && !orphans.length) {
     // 别白屏：先说清楚正在检测，有图的会一条条冒出来
     list.appendChild(el('div', 'ch-empty', pend.length
       ? ('正在检测 ' + pend.length + ' 张卡的内置图，有图的会一条条出现在这里，不用一直等。')
       : '还没有带内置图的角色卡。导入带插图的卡后，这里会出现卡片；图片会存到上面的目录里。'));
   }
   known.forEach(function (rec) { list.appendChild(libRow(rec, 'known')); });
+  // 删卡时没勾「一起删图库」的那批图：单独列一组，点开还能看 / 还能删
+  if (orphans.length) {
+    list.appendChild(el('div', 'ch-lib-sec', '已删角色卡保留的图片（' + orphans.length + ' 组）'));
+    orphans.forEach(function (o) { list.appendChild(orphanRow(o)); });
+  }
   if (pend.length) setTimeout(function () { try { hydrateLibCounts(); } catch (e) { /* ignore */ } }, 0);
+}
+
+// 一组「已删卡保留」的图：封面用第一张图，点整行看大图，右边能整组清掉
+function orphanRow(o) {
+  var row = el('div', 'ch-card ch-lib-row ch-orphan-row');
+  row.setAttribute('data-key', 'orphan:' + (o.key || ''));
+  var cover = el('div', 'ch-cover ch-cover-lib');
+  var first = (o.images || [])[0];
+  if (first && first.url) {
+    var img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = '';
+    img.src = first.url;
+    cover.appendChild(img);
+  } else {
+    cover.appendChild(el('span', 'ch-thumb-empty', '已清空'));
+  }
+  row.appendChild(cover);
+
+  var main = el('div', 'ch-card-main');
+  main.appendChild(el('div', 'ch-card-title', '《' + (o.name || '(未命名)') + '》'));
+  var bits = ['已删卡 · 图片保留', ((o.images || []).length) + ' 张'];
+  if (o.at) bits.push(fmtTime(o.at));
+  main.appendChild(el('div', 'ch-card-sub', bits.join(' · ')));
+  main.appendChild(el('div', 'ch-card-sub ch-orphan-tip', '删卡时没勾「一起删图库」，这些图还在本地图片库里'));
+  row.appendChild(main);
+
+  var acts = el('div', 'ch-card-acts');
+  var open = el('button', 'ch-btn ch-btn-mini', '查看');
+  open.addEventListener('click', function (e) {
+    e.stopPropagation();
+    openOrphanGallery(o);
+  });
+  acts.appendChild(open);
+  var wipe = el('button', 'ch-btn ch-btn-mini ch-btn-danger', '清空');
+  wipe.addEventListener('click', function (e) {
+    e.stopPropagation();
+    clearOrphanGroup(o);
+  });
+  acts.appendChild(wipe);
+  row.appendChild(acts);
+
+  row.addEventListener('click', function (e) {
+    if (e.target && e.target.closest && e.target.closest('button')) return;
+    openOrphanGallery(o);
+  });
+  return row;
+}
+
+function openOrphanGallery(o) {
+  if (!o || !(o.images || []).length) { flash('这一组图已经清空了', 2400, 'info'); return; }
+  var data = { name: o.name || '', extensions: { cardharbor: { images: o.images } } };
+  openGalleryDialog({ site: o.site, id: o.id, name: o.name || '', avatar: '', __orphan: true }, data);
+}
+
+async function clearOrphanGroup(o) {
+  if (!o || !(o.images || []).length) { flash('这一组图已经清空了', 2400, 'info'); return; }
+  var yes = await askConfirm({
+    title: '清空《' + (o.name || '') + '》保留的 ' + o.images.length + ' 张图？',
+    detail: '本地图片库里的这些文件会一起删掉（还被别的卡用着的会保留）。这一步不影响任何角色卡。',
+    okText: '清空',
+    cancelText: '算了',
+    danger: true
+  });
+  if (!yes) return;
+  var r = await deleteImagesOf(o.images);
+  dropOrphan(o.key);
+  invalidateLibrary();
+  renderLib();
+  try { refreshMini(true); } catch (e) { /* ignore */ }
+  flash('已清空这一组' + (r.del ? ('（本地文件 ' + r.del + ' 个）') : '')
+    + (r.kept ? ('，' + r.kept + ' 张还被别的卡用着、已保留') : ''), 4200, 'success');
 }
 
 function recRow(rec) {
@@ -10757,18 +10877,23 @@ function paintThumb(pic, url, onInfo) {
 
 // 正文图片查看器：数据来自卡里的 extensions.missai.images（导入时抽好的清单），
 // 不依赖宿主渲染 HTML，手机 / 电脑都能用。图裂了会先试宿主 /proxy 再标记。
-async function openGalleryDialog(rec) {
+async function openGalleryDialog(rec, preData) {
   if (document.querySelector('.ch-mask')) return;
-  var ch = null;
-  if (rec.avatar) {
-    flash('正在读取图片清单…', 2200, 'info');
-    try { ch = await fetchCharacterFull(rec.avatar); } catch (e) { ch = null; }
+  var ch = null, d = null;
+  if (preData) {
+    // 「已删卡保留」的那组图没有角色卡，直接用存下来的清单画
+    d = preData;
+  } else {
+    if (rec.avatar) {
+      flash('正在读取图片清单…', 2200, 'info');
+      try { ch = await fetchCharacterFull(rec.avatar); } catch (e) { ch = null; }
+    }
+    if (!ch) {
+      var av = await healRecAvatar(rec);
+      if (av) { try { ch = await fetchCharacterFull(av); } catch (e2) { ch = null; } }
+    }
+    d = ch ? cardDataOf(ch) : null;
   }
-  if (!ch) {
-    var av = await healRecAvatar(rec);
-    if (av) { try { ch = await fetchCharacterFull(av); } catch (e2) { ch = null; } }
-  }
-  var d = ch ? cardDataOf(ch) : null;
   var exts = (d && d.extensions && typeof d.extensions === 'object') ? d.extensions : {};
   var media = (exts.cardharbor && typeof exts.cardharbor === 'object') ? exts.cardharbor
     : ((exts.missai && typeof exts.missai === 'object') ? exts.missai : {});
@@ -10784,13 +10909,21 @@ async function openGalleryDialog(rec) {
   dlg.setAttribute('aria-modal', 'true');
 
   dlg.appendChild(el('div', 'ch-dialog-title', '《' + title + '》的图片' + (imgs.length ? (' · ' + imgs.length + ' 张') : '')));
-  dlg.appendChild(el('div', 'ch-dialog-tip', imgs.length
-    ? ('正文里的立绘 / CG / 面板图。点图片看大图，点「复制」拿地址。' +
-       (media.imgLocalized ? ('已存到本地图片库 user/images/' + (media.imgDir || imgLibDir()) + '/（共 ' + media.imgLocalized + ' 张）。') : '') +
-       (inline ? ('另有 ' + inline + ' 张内嵌图（data URI，跟着正文走，不在这个列表里）。') : ''))
-    : ('这张卡没有记录到可单独查看的正文图' +
-       (inline ? ('，只有 ' + inline + ' 张内嵌在正文里的图。') : '。') +
-       '老版本导入的卡请重新导入一次，图片清单才会写进卡里。')));
+  var tipText;
+  if (rec.__orphan) {
+    tipText = imgs.length
+      ? '这些是删掉角色卡时保留的图片（本地图片库里的文件，删卡时没勾「一起删图库」）。点图片看大图，点「复制」拿地址；不想要了就点「清空这一组图片」。'
+      : '这一组图已经清空了。';
+  } else {
+    tipText = imgs.length
+      ? ('正文里的立绘 / CG / 面板图。点图片看大图，点「复制」拿地址。' +
+        (media.imgLocalized ? ('已存到本地图片库 user/images/' + (media.imgDir || imgLibDir()) + '/（共 ' + media.imgLocalized + ' 张）。') : '') +
+        (inline ? ('另有 ' + inline + ' 张内嵌图（data URI，跟着正文走，不在这个列表里）。') : ''))
+      : ('这张卡没有记录到可单独查看的正文图' +
+        (inline ? ('，只有 ' + inline + ' 张内嵌在正文里的图。') : '。') +
+        '老版本导入的卡请重新导入一次，图片清单才会写进卡里。');
+  }
+  dlg.appendChild(el('div', 'ch-dialog-tip', tipText));
 
   if (imgs.length) {
     var grid = el('div', 'ch-gal');
@@ -10901,7 +11034,8 @@ function renderGalleryActions(acts, rec, ch, d, imgs, mask, DELSEL, syncSel) {
     return;
   }
   var missNow = imgs.filter(function (x) { return !x.local || x.localFailed; }).length;
-  if (missNow) {
+  // 已删卡的保留组没有卡可写回，别给「复查缺图」按钮（点了也没处存）
+  if (missNow && !rec.__orphan) {
     var afix = el('button', 'ch-btn', '复查缺图（' + missNow + ' 张）');
     afix.title = '把没下载成功的图再抓一遍，抓到的会写回卡里（开场白里的外链也会一起换掉）';
     afix.addEventListener('click', function () { redownloadMissing(rec, mask, afix); });
@@ -10911,8 +11045,8 @@ function renderGalleryActions(acts, rec, ch, d, imgs, mask, DELSEL, syncSel) {
   adel.title = '选中若干张图后一起删掉（本地文件也会删）';
   adel.addEventListener('click', function () { DELSEL.on = true; syncSel(); });
   acts.appendChild(adel);
-  var awipe = el('button', 'ch-btn ch-btn-danger', '清空本卡图片');
-  awipe.title = '删掉这张卡的全部内置图片，并把正文 / 开场白 / 世界书里的引用一起清掉';
+  var awipe = el('button', 'ch-btn ch-btn-danger', rec.__orphan ? '清空这一组图片' : '清空本卡图片');
+  awipe.title = rec.__orphan ? '删掉这一组保留的全部图片（本地文件一起删）' : '删掉这张卡的全部内置图片，并把正文 / 开场白 / 世界书里的引用一起清掉';
   awipe.addEventListener('click', function () { removeCardImages(rec, ch, d, imgs, imgs.map(function (_, i) { return i; })); });
   acts.appendChild(awipe);
   var acopy = el('button', 'ch-btn ch-btn-ghost', '复制全部链接');
@@ -11014,6 +11148,112 @@ function sharedLibStems(exceptAvatar) {
   return used;
 }
 
+// ---- 删卡 ≠ 删图库（1.9.8） ----
+// 以前删掉角色卡 / 记录，图库里那一行也跟着消失（文件还在磁盘上，但界面上找不回来）。
+// 现在删卡弹窗里有个勾选项，默认不勾：不勾就把这些图留在「图库」里单独列一组，
+// 勾了才连本地文件一起删。
+var ORPHAN_MAX = 300;
+
+function loadOrphans() {
+  var db = loadDB();
+  return Array.isArray(db.orphans) ? db.orphans : [];
+}
+
+function saveOrphans(list) {
+  var db = loadDB();
+  db.orphans = (list || []).slice(-ORPHAN_MAX);
+  saveDB();
+}
+
+function orphanKeyOf(site, id) {
+  return String(site || '') + '|' + String(id || '');
+}
+
+function findOrphan(key) {
+  var list = loadOrphans();
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] && list[i].key === key) return list[i];
+  }
+  return null;
+}
+
+function putOrphan(o) {
+  if (!o || !o.key) return null;
+  var list = loadOrphans().filter(function (x) { return x && x.key !== o.key; });
+  list.push(o);
+  saveOrphans(list);
+  return o;
+}
+
+function dropOrphan(key) {
+  var list = loadOrphans();
+  var next = list.filter(function (x) { return x && x.key !== key; });
+  if (next.length === list.length) return false;
+  saveOrphans(next);
+  return true;
+}
+
+// 这张卡里存到本地图片库的那些图（只认本地文件，外链不算「图库」）
+async function cardLibraryImages(rec) {
+  if (!rec || !rec.avatar) return [];
+  var ch = null;
+  try { ch = await fetchCharacterFull(rec.avatar); } catch (e) { ch = null; }
+  var d = ch ? cardDataOf(ch) : null;
+  if (!d) return [];
+  var imgs = [];
+  try { imgs = cardImageList({ data: d }, null) || []; } catch (e2) { imgs = []; }
+  return imgs.filter(function (im) { return im && im.url && libStemOf(im.url); });
+}
+
+// 删本地图文件：还被别的卡用着的跳过（文件名按原图地址去重，删了会让人家图裂）
+async function deleteImagesOf(imgs) {
+  var shared = sharedLibStems('');
+  var del = 0, kept = 0;
+  var arr = imgs || [];
+  for (var i = 0; i < arr.length; i++) {
+    var im = arr[i] || {};
+    var url = im.url || im.local || im.src || '';
+    var st = libStemOf(url);
+    if (!st) continue;
+    if (shared[st]) { kept++; continue; }
+    // eslint-disable-next-line no-await-in-loop
+    if (await deleteLibImage(url)) { del++; }
+    try { dropThumb(url); } catch (eT) { /* ignore */ }
+    if (i % 6 === 5) await sleep(0);
+  }
+  return { del: del, kept: kept };
+}
+
+function keepOrphanImages(rec, imgs) {
+  if (!rec || !imgs || !imgs.length) return null;
+  var o = {
+    key: orphanKeyOf(rec.site, rec.id),
+    site: rec.site || '',
+    id: String(rec.id || ''),
+    name: rec.name || '',
+    avatar: rec.avatar || '',
+    at: Date.now(),
+    images: imgs.map(function (im) {
+      return { url: im.url, src: im.src || '', kind: im.kind || '', alt: im.alt || '', local: !!im.local };
+    })
+  };
+  return putOrphan(o);
+}
+
+// 删卡（或删记录）时的统一收口：delImages=true 才动文件，否则原样留在图库里
+async function settleCardImages(rec, imgs, delImages) {
+  var key = orphanKeyOf(rec && rec.site, rec && rec.id);
+  var list = imgs || [];
+  if (!list.length) { dropOrphan(key); return { images: 0, del: 0, kept: 0, keptInLib: false }; }
+  if (delImages) {
+    dropOrphan(key);
+    var r = await deleteImagesOf(list);
+    return { images: list.length, del: r.del, kept: r.kept, keptInLib: false };
+  }
+  keepOrphanImages(rec, list);
+  return { images: list.length, del: 0, kept: 0, keptInLib: true };
+}
+
 async function removeCardImages(rec, ch, d, imgs, idxs) {
   idxs = (idxs || []).map(Number).filter(function (i) { return i >= 0 && i < imgs.length; });
   if (!idxs.length) { flash('先点选要删的图片', 2400, 'warn'); return; }
@@ -11042,6 +11282,24 @@ async function removeCardImages(rec, ch, d, imgs, idxs) {
     // 缩略图跟着一起清（内存 + IndexedDB），否则缓存只增不减
     if (delList[i].url) dropThumb(delList[i].url);
     if (delList[i].src && delList[i].src !== delList[i].url) dropThumb(delList[i].src);
+  }
+  // 「已删卡保留」的那一组图：没有角色卡可写回，改这份清单就行
+  if (rec && rec.__orphan) {
+    var oKey = orphanKeyOf(rec.site, rec.id);
+    var bucket = findOrphan(oKey);
+    if (bucket) {
+      bucket.images = keep.map(function (im) {
+        return { url: im.url, src: im.src || '', kind: im.kind || '', alt: im.alt || '', local: !!im.local };
+      });
+      if (bucket.images.length) putOrphan(bucket); else dropOrphan(oKey);
+    }
+    var om = document.querySelector('.ch-mask');
+    if (om) om.remove();
+    var oLeft = bucket && bucket.images ? bucket.images.length : 0;
+    flash('已删除 ' + delList.length + ' 张图片' + (oLeft ? ('，这一组还剩 ' + oLeft + ' 张') : '，这一组已清空'), 4200, 'success');
+    try { renderLib(); } catch (eL) { /* ignore */ }
+    try { refreshMini(true); } catch (eM) { /* ignore */ }
+    return;
   }
   var map = Object.create(null);
   delList.forEach(function (im) { if (im.url) map[im.url] = ''; if (im.src) map[im.src] = ''; });
@@ -11567,6 +11825,11 @@ async function deleteRecDialog(rec) {
     detail: ch
       ? '这张卡在角色库里还有实体。选择要删除的范围（聊天=这张卡的所有聊天存档）：'
       : '这条记录没有绑定角色库里的卡，删卡/删聊天会跳过。',
+    checkbox: {
+      label: '同时删除这张卡的图库图片（本地文件一起删）',
+      note: '默认不勾：角色卡 / 记录删掉后，这些图会留在「图库 → 已删角色卡保留的图片」里，随时可以看或再删。',
+      checked: false
+    },
     buttons: [
       { label: '取消', value: null, kind: 'ghost' },
       { label: '只删扩展里的记录', value: 'rec' },
@@ -11576,12 +11839,17 @@ async function deleteRecDialog(rec) {
       { label: '删角色卡 + 聊天记录 + 扩展记录', value: 'all', kind: 'danger' }
     ]
   });
-  if (!v) return;
-  var delCard = (v === 'card' || v === 'cardchat' || v === 'all');
-  var delChats = (v === 'chats' || v === 'cardchat' || v === 'all');
-  var delRecFlag = (v === 'rec' || v === 'all');
+  if (!v || !v.value) return;
+  var choice = v.value;
+  var delImages = !!v.checked;
+  var delCard = (choice === 'card' || choice === 'cardchat' || choice === 'all');
+  var delChats = (choice === 'chats' || choice === 'cardchat' || choice === 'all');
+  var delRecFlag = (choice === 'rec' || choice === 'all');
   var av2 = String(rec.avatar || '').trim();
   var chatN = 0;
+  // 先把这张卡的本地图抄下来：图库要不要一起删，等卡删完再处理（顺序反了就捞不到清单）
+  var libImgs = [];
+  if (delCard || delRecFlag) { try { libImgs = await cardLibraryImages(rec); } catch (eI) { libImgs = []; } }
   // 真要删东西了：先备份到回收站（恢复时能重建卡）
   if (delCard || delRecFlag) { try { trashPut(await snapshotForDelete(rec)); } catch (eT) { /* 备份失败不拦删除 */ } }
   try {
@@ -11595,14 +11863,23 @@ async function deleteRecDialog(rec) {
     return;
   }
   if (delRecFlag) delRec(rec.site, rec.id);
+  // 图库单独处理：勾了才删文件，不勾就留成图库里的一组
+  var lr = null;
+  if (libImgs.length && (delCard || delRecFlag)) {
+    try { lr = await settleCardImages(rec, libImgs, delImages); } catch (eS) { lr = null; }
+  }
   flushDB();
   var msg = '已删除';
   if (delCard) msg += '角色卡';
   if (delChats) msg += (msg === '已删除' ? '' : ' + ') + '聊天' + (chatN ? '(' + chatN + ')' : '');
   if (delRecFlag) msg += (msg === '已删除' ? '' : ' + ') + '记录';
-  flash(msg, 2800, 'success');
+  if (lr && lr.keptInLib) msg += '，图库图 ' + lr.images + ' 张已保留';
+  else if (lr && lr.del) msg += '，删图库图 ' + lr.del + ' 张';
+  if (lr && lr.kept) msg += (lr.kept + ' 张还被别的卡用着、已保留');
+  flash(msg, 3200, 'success');
   invalidateLibrary();
   renderRecs();
+  try { renderLib(); } catch (eL) { /* ignore */ }
 }
 
 // 多选删除：勾选若干条记录（可跨页），全选本页只是快速批量勾选
@@ -11696,6 +11973,11 @@ async function deleteSelectedRecs() {
   var v = await askChoice({
     title: '删除 ' + recs.length + ' 条记录',
     detail: '其中 ' + withCard + ' 条绑定了角色库里的卡。选择要删除的范围（聊天=这张卡的所有聊天存档）：',
+    checkbox: {
+      label: '同时删除这些卡的图库图片（本地文件一起删）',
+      note: '默认不勾：卡删掉后图会留在「图库 → 已删角色卡保留的图片」里，随时可以看或再删。',
+      checked: false
+    },
     buttons: [
       { label: '取消', value: null, kind: 'ghost' },
       { label: '只删扩展里的记录', value: 'rec' },
@@ -11705,13 +11987,15 @@ async function deleteSelectedRecs() {
       { label: '删角色卡 + 聊天记录 + 扩展记录', value: 'all', kind: 'danger' }
     ]
   });
-  if (!v) return;
-  var delCard = (v === 'card' || v === 'cardchat' || v === 'all');
-  var delChats = (v === 'chats' || v === 'cardchat' || v === 'all');
-  var delRecFlag = (v === 'rec' || v === 'all');
+  if (!v || !v.value) return;
+  var choice = v.value;
+  var delImages = !!v.checked;
+  var delCard = (choice === 'card' || choice === 'cardchat' || choice === 'all');
+  var delChats = (choice === 'chats' || choice === 'cardchat' || choice === 'all');
+  var delRecFlag = (choice === 'rec' || choice === 'all');
   UI.busy = true;
   UI.busyAt = Date.now();
-  var done = 0, fail = 0, chatN = 0;
+  var done = 0, fail = 0, chatN = 0, keepGroups = 0, delImgN = 0;
   try {
     // 先把要删的这批备份进回收站（批量删除最容易误选）
     try {
@@ -11722,6 +12006,11 @@ async function deleteSelectedRecs() {
       var r = recs[i];
       var av = String(r.avatar || '').trim();
       var bad = false;
+      // 图库清单要在删卡之前捞（卡删了就取不到图了）；明确没图的记录不白跑一趟
+      var libImgs = [];
+      if ((delCard || delRecFlag) && av && !(r.imgChecked && !Number(r.imgCount))) {
+        try { libImgs = await cardLibraryImages(r); } catch (eI) { libImgs = []; }
+      }
       if (av && delCard) {
         try {
           await deleteCharacter(av, !delChats); // keepChats=true → 不连聊天一起删
@@ -11735,6 +12024,14 @@ async function deleteSelectedRecs() {
         try { chatN += await deleteCharacterChats(av); } catch (e2) { bad = true; log('批量删聊天失败', r.name, errMsg(e2)); }
       }
       if (delRecFlag) delRec(r.site, r.id);
+      // 卡没删成功就别动图：否则角色卡还在、图没了，卡里全是裂图
+      if (libImgs.length && !(delCard && av && bad)) {
+        try {
+          var lr = await settleCardImages(r, libImgs, delImages);
+          if (lr && lr.keptInLib) keepGroups++;
+          if (lr && lr.del) delImgN += lr.del;
+        } catch (eS) { /* 图库处理失败不影响删卡结果 */ }
+      }
       if (bad) fail++; else done++;
       if (i % 10 === 0) await sleep(0);
     }
@@ -11749,8 +12046,11 @@ async function deleteSelectedRecs() {
   renderRecs();
   var msg = '完成：处理 ' + done + ' 条';
   if (chatN) msg += '，删聊天 ' + chatN + ' 个';
+  if (keepGroups) msg += '，' + keepGroups + ' 组图库图已保留';
+  if (delImgN) msg += '，删图库图 ' + delImgN + ' 张';
   if (fail) msg += '，' + fail + ' 条出错（头像对不上或无权限）';
-  flash(msg, 4200, fail ? 'error' : 'success');
+  flash(msg, 4600, fail ? 'error' : 'success');
+  try { renderLib(); } catch (eL) { /* ignore */ }
 }
 
 async function applyAllUpdates() {
@@ -12483,6 +12783,24 @@ try {
     // 本地文件共用保护（删图 / 清回收站时用）
     libStemOf: libStemOf,
     sharedLibStems: sharedLibStems,
+    // 删卡 / 图库分开删（1.9.8）
+    loadOrphans: loadOrphans,
+    putOrphan: putOrphan,
+    dropOrphan: dropOrphan,
+    findOrphan: findOrphan,
+    orphanKeyOf: orphanKeyOf,
+    keepOrphanImages: keepOrphanImages,
+    deleteImagesOf: deleteImagesOf,
+    settleCardImages: settleCardImages,
+    cardLibraryImages: cardLibraryImages,
+    orphanRow: orphanRow,
+    renderGalleryActions: renderGalleryActions,
+    askChoice: askChoice,
+    REC: REC,
+    deleteRecDialog: deleteRecDialog,
+    deleteSelectedRecs: deleteSelectedRecs,
+    openOrphanGallery: openOrphanGallery,
+    clearOrphanGroup: clearOrphanGroup,
     popCards: popCards,
     togglePop: togglePop,
     renderPop: renderPop,

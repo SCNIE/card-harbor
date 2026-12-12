@@ -307,6 +307,17 @@
   background: transparent;
 }
 
+/* 随机模式的「刷新一批」：和普通翻页按钮同尺寸，只是描边用主色，认出这不是翻页 */
+.ch-btn.ch-btn-rand {
+  border-color: var(--ch-accent);
+  color: var(--ch-accent);
+  font-weight: 600;
+}
+
+.ch-btn.ch-btn-rand:hover {
+  background: rgba(255, 255, 255, .06);
+}
+
 .ch-btn-mini {
   min-height: 34px;
   padding: 5px 10px;

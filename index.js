@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.9.5';
+var VERSION = '1.9.7';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次改了正文图片的处理（抽出地址、留 Markdown、写进 gallery），
 // 所以 1.6.3 只让蜜丝来源的卡按新规则重写一遍。
@@ -5227,9 +5227,12 @@ async function trashPurge(tid) {
     danger: true
   });
   if (!yes) return;
-  var n = 0;
+  var n = 0, kept = 0;
   var arr = (t.imgs || []).slice();
+  // 同一个本地文件可能还被别的卡用着（文件名按原图地址去重），这种就不删，免得连累人家
+  var shared = sharedLibStems('');
   for (var i = 0; i < arr.length; i++) {
+    if (shared[libStemOf(arr[i])]) { kept++; continue; }
     // eslint-disable-next-line no-await-in-loop
     var ok = await deleteLibImage(imgLibWebDir() + '/' + arr[i]);
     if (ok) { n++; try { dropThumb(arr[i]); } catch (eD) { /* ignore */ } }
@@ -5237,7 +5240,8 @@ async function trashPurge(tid) {
   }
   var left = trashDrop(tid);
   renderTrash();
-  flash('已彻底删除' + (n ? ('，清掉 ' + n + ' 张本地图') : '') + (left ? '' : '，回收站已清空'), 3800, 'info');
+  flash('已彻底删除' + (n ? ('，清掉 ' + n + ' 张本地图') : '')
+    + (kept ? ('，' + kept + ' 张还被别的卡用着、已保留') : '') + (left ? '' : '，回收站已清空'), 3800, 'info');
 }
 
 // 回收站弹层：列出来给「恢复 / 彻底删除」
@@ -5485,9 +5489,12 @@ async function resumeJob(opt) {
         } catch (eR) { /* 认领失败 / 超时就走正常导入 */ }
       }
       if (!r && !tk.aborted) {
+        var itemTok = newToken();
         try {
-          r = await withAbort(importOne(it, { mode: 'skip' }), tk, importItemTimeoutMs(), '《' + curName + '》导入');
+          r = await withAbort(importOne(it, { mode: 'skip', token: itemTok }), tk, importItemTimeoutMs(),
+            '《' + curName + '》导入', function () { itemTok.aborted = true; });
         } catch (e) {
+          itemTok.aborted = true;
           r = { ok: false, status: 'error', msg: errMsg(e) };
         }
       }
@@ -6239,7 +6246,11 @@ async function dedupeSameNameCards(card, keepAvatar) {
   return removed;
 }
 
-async function createWithFallback(card, avatarBlob) {
+async function createWithFallback(card, avatarBlob, tok) {
+  // 超时 / 手动停止之后，被 withAbort 放弃的那次 importOne 其实还在后台跑。
+  // 它要是接着建卡，用户看到的是「失败」，角色库里却凭空多一张。
+  // 建卡是所有分支的唯一出口，所以拦在这里最省事。
+  if (tok && tok.aborted) throw new Error('这张卡已作废（导入被停止/超时），不建卡');
   var animated = avatarBlob && avatarBlob.__apng;
 
   // 动图优先走 PNG 卡导入：create/edit 会在 Rust 端把多帧重新编码成单帧 PNG，
@@ -6397,6 +6408,7 @@ function recFromMapped(item, mapped, avatar, extra) {
 // opts.mode: 'skip'（默认，遇重复跳过） | 'force'（重复也导入一张新卡）
 async function importOne(item, opts) {
   opts = opts || {};
+  var tok = opts.token || null;
   var out = { ok: false, status: 'error', msg: '', item: item, avatar: null, name: item.name };
 
   var mapped;
@@ -6466,7 +6478,7 @@ async function importOne(item, opts) {
       var blobU = await avatar();
       if (cfg.updateMode === 'copy') {
         // 另存为新卡：老卡留着当存档，台账改为指向新卡
-        var avCopy = await bindAvatarFor(card, await createWithFallback(card, blobU));
+        var avCopy = await bindAvatarFor(card, await createWithFallback(card, blobU, tok));
         var prev = (dup.rec.prevAvatars || []).slice();
         if (dup.rec.avatar) prev.push(dup.rec.avatar);
         putRecMerged(recFromMapped(item, mapped, avCopy, { prevAvatars: prev }), { force: true });
@@ -6476,7 +6488,7 @@ async function importOne(item, opts) {
       }
       var r = await updateExisting(dup.rec, card, blobU);
       if (r.mode === 'recreate') {
-        var av0 = await bindAvatarFor(card, await createWithFallback(card, blobU));
+        var av0 = await bindAvatarFor(card, await createWithFallback(card, blobU, tok));
         putRecMerged(recFromMapped(item, mapped, av0), { force: true });
         out.ok = true; out.status = 'created'; out.avatar = av0;
         out.msg = '原卡已不在库里，按新卡导入';
@@ -6510,7 +6522,7 @@ async function importOne(item, opts) {
 
     var blob = await avatar();
     var doneCreate = chTimer('import', '建卡（createWithFallback）');
-    var createdAv = await createWithFallback(card, blob);
+    var createdAv = await createWithFallback(card, blob, tok);
     doneCreate({ avatar: createdAv ? String(createdAv).slice(0, 40) : '(空)', withBlob: !!blob });
     var newAvatar = await bindAvatarFor(card, createdAv);
     if (!newAvatar) {
@@ -7276,7 +7288,12 @@ var UI = {
   searchScan: 0,
   searchLastPage: 0,
   recPage: 1,
-  recKw: ''
+  recKw: '',
+  // 随机模式：上一次抽到的页码 / 抽过几次 / 估计的池子总量（站点首屏带 total 时补上）
+  randPage: 0,
+  randCount: 0,
+  randTotal: 0,
+  randKindUsed: ''
 };
 
 function itemKey(it) {
@@ -8588,6 +8605,8 @@ function buildUI() {
   $('ch-source').addEventListener('change', function () {
     cfg.source = $('ch-source').value;
     saveSettings();
+    // 换源后「池子多大」要重新学：不然随机可能按上一个源的页数去抽，抽到空页
+    UI.randTotal = 0;
     fillKinds();
     resetBrowse();
     loadPage(true);
@@ -8795,8 +8814,12 @@ function bindDrawerSwipe() {
   if (!d || d.__chSwipeBound) return;
   d.__chSwipeBound = true;
   var sx = 0, sy = 0, at = 0, active = false;
+  // 这些是「自己会吃手势」的控件/浮层：在它们上面划，是它们的交互，不该顺带切区域。
+  // （以前只挡了弹层 mask，于是在图片浮窗里横滑、拖悬浮球、拉左侧快速条都会把区域切走。）
+  var SWIPE_BLOCK_SEL = '.ch-mask, #ch-pop, #ch-sphere, .ch-rail, .ch-gal-big, .ch-viewer-mask, .ch-dialog';
   function blocked(t) {
     if (document.querySelector('.ch-mask')) return true;
+    try { if (t && t.closest && t.closest(SWIPE_BLOCK_SEL)) return true; } catch (eSel) { /* ignore */ }
     var tag = String((t && t.tagName) || '').toUpperCase();
     return /^(INPUT|TEXTAREA|SELECT|OPTION)$/.test(tag);
   }
@@ -8857,19 +8880,35 @@ function switchTab(tab) {
   setTimeout(positionRail, 320);
 }
 
+// 「随机一批」：不写进各站点的 kinds，而是一个伪分类——它不翻页，只用「刷新」换一批。
+var RANDOM_KIND = '__random__';
+var RANDOM_LABEL = '🎲 随机一批';
+
+function isRandomKind() {
+  return String(UI.kind || '') === RANDOM_KIND;
+}
+
 function fillKinds() {
   var sel = $('ch-kind');
   if (!sel) return;
   var s = site();
   function paint(kinds) {
+    var keep = UI.kind;
+    var stillThere = keep === RANDOM_KIND;
     sel.innerHTML = '';
+    var ro = document.createElement('option');
+    ro.value = RANDOM_KIND;
+    ro.textContent = RANDOM_LABEL;
+    sel.appendChild(ro);
     (kinds || []).forEach(function (k) {
       var o = document.createElement('option');
       o.value = k.id;
       o.textContent = k.label;
       sel.appendChild(o);
+      if (k.id === keep) stillThere = true;
     });
-    UI.kind = (kinds && kinds[0] && kinds[0].id) || 'all';
+    // 保留用户已经选的分类（妹魔都的分类表是异步补齐的，重画不能把人踢回「全部」）
+    UI.kind = (keep && stillThere) ? keep : ((kinds && kinds[0] && kinds[0].id) || 'all');
     sel.value = UI.kind;
   }
   paint(s.kinds);
@@ -8877,12 +8916,7 @@ function fillKinds() {
   if (typeof s.loadKinds === 'function') {
     s.loadKinds().then(function (kinds) {
       if (!kinds || !kinds.length || site() !== s) return;
-      var keep = UI.kind;
       paint(kinds);
-      if (keep && kinds.some(function (k) { return k.id === keep; })) {
-        UI.kind = keep;
-        sel.value = keep;
-      }
     }).catch(function () { /* 拉不到分类就只用「全部」 */ });
   }
 }
@@ -8890,6 +8924,119 @@ function fillKinds() {
 function browsePageSize() {
   var n = Number(cfg && cfg.browsePageSize);
   return [50, 100, 200].indexOf(n) >= 0 ? n : 50;
+}
+
+// 随机模式每批最多抓多少——妹魔都的列表接口超 100 会直接返回 0 条
+function randomFetchSize() {
+  var n = browsePageSize();
+  if (cfg.source === 'meimo') n = Math.min(n, 100);
+  if (cfg.source === 'risu') n = Math.max(n, 30);
+  return n;
+}
+
+// 随机能抽到的最深页：站点不给总数时给个保守上限，夠打散就行
+function randomMaxPage() {
+  var size = randomFetchSize();
+  var total = Number(UI.randTotal || UI.total) || 0;
+  if (cfg.source === 'risu') return 1;
+  if (cfg.source === 'soulai' && (UI.kind === 'today' || UI.kind === 'recommend')) return 1;
+  if (total > 0) return Math.max(1, Math.min(Math.ceil(total / size), 400));
+  if (cfg.source === 'missai') return 60;
+  if (cfg.source === 'chub') return 40;
+  if (cfg.source === 'meimo') return 40;
+  if (cfg.source === 'soulai') return 20;
+  return 20;
+}
+
+function shuffleInPlace(arr) {
+  for (var i = arr.length - 1; i > 0; i--) {
+    var j = Math.floor(Math.random() * (i + 1));
+    var t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+  }
+  return arr;
+}
+
+// 随机一批：不翻页，随机抽一整页拿回来打散后替换列表。
+// 蜜丝 / Chub 任何一页都会带 total，第一次抽完就能把池子撑到全站范围。
+async function loadRandomBatch() {
+  if (UI.loading) { UI.pendingReload = true; return; }
+  UI.loading = true;
+  scrollListTop('browse');
+  var btn = $('ch-loadmore');
+  if (btn) btn.hidden = true;
+  var size = randomFetchSize();
+  var s = site();
+  var baseKind = (s.kinds && s.kinds[0] && s.kinds[0].id) || 'all';
+  var kind = baseKind;
+  var page = 1;
+  var maxPage = randomMaxPage();
+  setStatus('正在从 ' + s.label + ' 随机抽一批…');
+
+  var got = null;
+  var tried = {};
+  for (var attempt = 0; attempt < 3; attempt++) {
+    if (cfg.source === 'risu') {
+      // Risu 首页只有一页，想打散只能随机挑一个标签榜单再随机翻一页
+      var tags = (s.kinds || []).filter(function (k) { return /^tag:/.test(k.id); });
+      if (tags.length && Math.random() > 0.25) {
+        kind = tags[Math.floor(Math.random() * tags.length)].id;
+        page = 1 + Math.floor(Math.random() * 5);
+      } else {
+        kind = 'hot';
+        page = 1;
+      }
+    } else {
+      page = 1 + Math.floor(Math.random() * maxPage);
+      // 连着两次抽到同一页会觉得「没刷新」，跳开一格
+      if (maxPage > 1 && page === UI.randPage) page = (page % maxPage) + 1;
+    }
+    var tk = kind + '#' + page;
+    if (tried[tk]) {
+      page = (page % Math.max(1, maxPage)) + 1;
+      tk = kind + '#' + page;
+    }
+    tried[tk] = 1;
+    try {
+      got = await s.list(kind, page, '', size, '');
+    } catch (e) {
+      got = { ok: false, error: errMsg(e) };
+    }
+    if (got && got.ok) {
+      UI.randTotal = Number(got.total) || UI.randTotal || 0;
+      if ((got.items || []).length >= 3) break;
+    }
+  }
+  UI.loading = false;
+
+  if (!got || !got.ok) {
+    setStatus('随机失败：' + ((got && got.error) || '未知错误') + '　点「刷新一批」再试一次。', 'error');
+    renderBrowsePagers();
+    if (UI.pendingReload) { UI.pendingReload = false; setTimeout(function () { loadRandomBatch(); }, 600); }
+    return;
+  }
+
+  var items = shuffleInPlace((got.items || []).slice()).slice(0, size);
+  UI.items = [];
+  UI.itemMap = {};
+  items.forEach(function (it) {
+    var k = itemKey(it);
+    if (!UI.itemMap[k]) { UI.items.push(it); UI.itemMap[k] = it; }
+  });
+  UI.page = 0;
+  UI.hasMore = false;
+  UI.searchMode = false;
+  UI.randPage = page;
+  UI.randKindUsed = kind;
+  UI.randCount = (UI.randCount || 0) + 1;
+  pruneStaleSelection();
+  renderBrowseList();
+  renderBrowsePagers();
+  var via = got.transport ? ('　通道：' + got.transport) : '';
+  var pool = (cfg.source === 'risu')
+    ? ('「' + String(kind).replace(/^tag:/, '') + '」第 ' + page + ' 页')
+    : ('第 ' + page + ' / ' + maxPage + ' 页里随机抽的');
+  setStatus('随机一批（第 ' + UI.randCount + ' 次刷新）· 本批 ' + UI.items.length + ' 张 · ' + pool + via);
+  if (UI.pendingReload) { UI.pendingReload = false; loadRandomBatch(); }
 }
 
 function resetBrowse() {
@@ -8903,6 +9050,9 @@ function resetBrowse() {
   UI.status = {};
   UI.searchScan = 0;
   UI.searchLastPage = 0;
+  UI.randPage = 0;
+  UI.randCount = 0;
+  UI.randKindUsed = '';
   var list = $('ch-list');
   if (list) list.innerHTML = '';
   updateSelInfo();
@@ -8913,6 +9063,7 @@ var BROWSE_CACHE_KEY = 'card-harbor.browse.v1';
 
 function saveBrowseCache() {
   if (UI.keyword) return;
+  if (isRandomKind()) return;
   if (UI.page !== 1) return;
   try {
     window.localStorage.setItem(BROWSE_CACHE_KEY, JSON.stringify({
@@ -8953,6 +9104,8 @@ async function loadPage(first, pageNo) {
   // 上一次请求还没回来时，不要直接丢掉这次请求（否则改标签/改搜索词会「没反应」），
   // 先记下来，等当前请求结束再补一次。
   if (UI.loading) { UI.pendingReload = true; return; }
+  // 选的是「随机一批」且没在搜索：走随机刷新，不翻页
+  if (isRandomKind() && !String(UI.keyword || '').trim()) return loadRandomBatch();
   UI.loading = true;
   scrollListTop('browse');
   var btn = $('ch-loadmore');
@@ -8983,7 +9136,11 @@ async function loadPage(first, pageNo) {
         UI.searchLastPage = r.lastPage || from;
       }
     } else {
-      r = await site().list(UI.kind, target, kw, size, tag);
+      // 随机伪分类不是站点认识的 kind，搜索时退回该源的第一档
+      var listKind = isRandomKind()
+        ? (((site().kinds || [])[0] || {}).id || 'all')
+        : UI.kind;
+      r = await site().list(listKind, target, kw, size, tag);
     }
   } catch (e) {
     r = { ok: false, error: errMsg(e) };
@@ -9062,6 +9219,9 @@ async function loadPage(first, pageNo) {
 function renderBrowsePagers() {
   var box = $('ch-pager-top');
   var size = browsePageSize();
+  if (!box) return;
+  // 随机模式没有「第几页」，只留一个刷新按钮（位置就是原翻页条这块）
+  if (isRandomKind() && !String(UI.keyword || '').trim()) { renderRandomBar(box); return; }
   var total = Number(UI.total) || 0;
   var pages = 0;
   if (!UI.searchMode) {
@@ -9075,6 +9235,23 @@ function renderBrowsePagers() {
     unit: '张',
     onGo: function (p) { scrollListTop('browse'); loadPage(false, p); }
   });
+}
+
+// 随机模式的顶部条：只有一个「刷新一批」+ 本批信息。
+// 用户要求刷新按钮放在原「上一页」的位置，也就是整条最左边。
+function renderRandomBar(box) {
+  box.innerHTML = '';
+  box.hidden = false;
+  var refresh = el('button', 'ch-btn ch-btn-mini ch-btn-rand', '🔄 刷新一批');
+  refresh.id = 'ch-rand-refresh';
+  refresh.title = '从随机页里重新抽一批（每批张数用上面的 50/100/200 选）';
+  refresh.disabled = !!UI.loading;
+  refresh.addEventListener('click', function () { loadRandomBatch(); });
+  var info = el('span', 'ch-pager-info', '随机模式 · 本批 ' + (UI.items || []).length + ' 张'
+    + (UI.randCount ? (' · 已刷 ' + UI.randCount + ' 次') : '')
+    + ' · 每批 ' + randomFetchSize() + ' 张' + (randomFetchSize() < browsePageSize() ? '（该源上限）' : ''));
+  box.appendChild(refresh);
+  box.appendChild(info);
 }
 
 // 把列表区域的滚动位置拉回顶部（翻页 / 换源 / 新搜索时用）
@@ -9449,7 +9626,9 @@ async function importerOne(it) {
   var r;
   try {
     // 单张导入同样要有上限：图多的卡可能几分钟，但绝不无限等
-    r = await withAbort(importOne(it, { mode: 'skip' }), newToken(), importItemTimeoutMs(), '《' + it.name + '》导入');
+    var oneTok = newToken();
+    r = await withAbort(importOne(it, { mode: 'skip', token: oneTok }), oneTok, importItemTimeoutMs(),
+      '《' + it.name + '》导入', function () { oneTok.aborted = true; });
   } catch (eI) {
     r = { ok: false, status: 'error', msg: errMsg(eI) };
   } finally {
@@ -9499,7 +9678,7 @@ function abortToken(tk) {
 }
 
 // 把 promise 包成「最多等 ms 毫秒、可被 token 立刻打断」的形式
-function withAbort(promise, token, ms, label) {
+function withAbort(promise, token, ms, label, onAbort) {
   label = label || '操作';
   return new Promise(function (resolve, reject) {
     var finished = false;
@@ -9511,14 +9690,19 @@ function withAbort(promise, token, ms, label) {
       if (token && token.fire === kill) token.fire = null;
       fn(v);
     }
-    function kill() {
-      fin(reject, new Error(label + '已停止'));
+    function kill(err) {
+      // 这一层放弃等待了，但被丢下的 importOne 还在后台跑。
+      // 通过 onAbort 给它单独打个「作废」标记，让它别再建卡 / 写记录；
+      // 不直接用 token.aborted，是因为批量导入共用一个 token，打上会把后面所有卡都误杀。
+      if (typeof onAbort === 'function') { try { onAbort(); } catch (eA) { /* ignore */ } }
+      fin(reject, err || new Error(label + '已停止'));
     }
     if (token) {
-      if (token.aborted) { fin(reject, new Error(label + '已停止')); return; }
+      if (token.aborted) { kill(new Error(label + '已停止')); return; }
       token.fire = kill;
     }
-    if (ms > 0) timer = setTimeout(function () { fin(reject, new Error(label + '超时（' + Math.round(ms / 1000) + ' 秒没有返回）')); }, ms);
+    // 超时也走 kill：超时后同样要通知底层作废，否则那张卡会「报失败但照样建出来」
+    if (ms > 0) timer = setTimeout(function () { kill(new Error(label + '超时（' + Math.round(ms / 1000) + ' 秒没有返回）')); }, ms);
     Promise.resolve(promise).then(function (v) { fin(resolve, v); }, function (e) { fin(reject, e); });
   });
 }
@@ -9764,9 +9948,15 @@ async function importBatch(items) {
       UI.status[key] = { kind: 'busy', text: '导入中…' };
       refreshRowBadge(key);
       var r;
+      // 每张卡一个自己的「作废」标记：超时 / 停止时这一层不再等它，
+      // 但被丢下的那次 importOne 会看到标记，建卡前自己收手，不会凭空多一张卡。
+      var cardTok = newToken();
       try {
-        r = await withAbort(importOne(it, { mode: 'skip' }), IMP.token, importItemTimeoutMs(), '《' + (it.name || '') + '》导入');
+        r = await withAbort(importOne(it, { mode: 'skip', token: cardTok }), IMP.token,
+          importItemTimeoutMs(), '《' + (it.name || '') + '》导入',
+          function () { cardTok.aborted = true; });
       } catch (e1) {
+        cardTok.aborted = true;
         if (IMP.cancel) {
           // 手动停止：这张没导完，放回队列尾巴，退出前会被写进断点
           IMP.queue.push(it);
@@ -9782,6 +9972,9 @@ async function importBatch(items) {
         : { kind: 'err', text: '失败：' + clip(r.msg, 20) };
       if (r.ok) UI.selected[key] = false;
       if (r.ok) { dropJobItem(it.site, it.id); if (IMP.queued) delete IMP.queued[key]; }
+      // 失败 / 超时 / 停止的卡已经不在队列里了，排队标记得放掉，否则这张卡这一轮再也选不进去
+      // （用户看到的是「已加入队列」，实际它谁都不在）。
+      if (!r.ok && IMP.queued) delete IMP.queued[key];
       if (r.ok) scheduleRecsRefresh();   // 导一张就让「记录」页跟着变，不用等整批结束
       refreshRowBadge(key);
       updateSelInfo();
@@ -9936,7 +10129,10 @@ function recListSig(all) {
   (all || []).forEach(function (r) {
     parts.push(r.site, r.id, r.avatar || '', r.name || '', r.updatedAt || r.at || 0,
       r.fav ? 1 : 0, r.updateAvailable ? 1 : 0, (r.note || '').length,
-      (r.warnings || []).join('|'));
+      (r.warnings || []).join('|'),
+      // 删图 / 补存图只改这几个字段、不一定动 updatedAt：不放进签名，
+      // 记录页上「图 N」的角标就会停在旧数字上（要切页才更新）
+      Number(r.imgCount) || 0, Number(r.imgLocalized) || 0, (r.tags || []).join(','), (r.desc || '').length);
   });
   return parts.join('~');
 }
@@ -10330,6 +10526,17 @@ function renderPager(total, size, page) {
 // 这里给每张图做一张 260px 的静帧缩略（动图只取第一帧），存进 IndexedDB 复用，
 // 图上再打「动」标记；点开大图看的还是原图（动图照旧会动）。
 var THUMB_MEM = Object.create(null);
+// 内存里的缩略是 JPEG dataURL（每张 ~15-40KB）。不设上限的话，翻几百张 CG 之后
+// 这块会一直涨（手机上 WebView 的内存很紧）。超过上限就丢最早进来的那批 ——
+// IndexedDB 里还有副本，重新打开图库会再取回来，不影响显示。
+var THUMB_MEM_MAX = 240;
+function thumbMemSet(k, v) {
+  if (!k) return;
+  THUMB_MEM[k] = v;
+  var keys = Object.keys(THUMB_MEM);
+  if (keys.length <= THUMB_MEM_MAX) return;
+  for (var i = 0; i < keys.length - THUMB_MEM_MAX; i++) delete THUMB_MEM[keys[i]];
+}
 var THUMB_INFLIGHT = Object.create(null);
 var THUMB_FAIL = Object.create(null);   // 做不出缩略的地址：短时间别再试，免得图库一片转圈
 var THUMB_DB = null;
@@ -10473,7 +10680,7 @@ async function thumbOf(url) {
   if (THUMB_FAIL[key] && Date.now() - THUMB_FAIL[key] < 600000) return null;
   var p = (async function () {
     var hit = await thumbDbGet(key);
-    if (hit && hit.d) { THUMB_MEM[key] = hit; return hit; }
+    if (hit && hit.d) { thumbMemSet(key, hit); return hit; }
     var blob = await fetchBlobQuick(key, 9000);
     if (!blob && !/^\/(?!\/)/.test(key)) {
       // 外链图直连被 CORS 挡住时，走宿主同源代理读字节（不然缩略永远做不出来）
@@ -10482,7 +10689,7 @@ async function thumbOf(url) {
     if (!blob) { THUMB_FAIL[key] = Date.now(); return null; }
     var t = await makeThumbFromBlob(blob);
     if (!t) { THUMB_FAIL[key] = Date.now(); return null; }
-    THUMB_MEM[key] = t;
+    thumbMemSet(key, t);
     thumbDbPut(key, t);
     return t;
   })();
@@ -10500,7 +10707,7 @@ function primeThumbFromB64(b64, type, url) {
       var blob = new Blob([b64ToBytes(b64)], { type: type || 'image/jpeg' });
       var t = await makeThumbFromBlob(blob);
       if (!t) return null;
-      THUMB_MEM[key] = t;
+      thumbMemSet(key, t);
       thumbDbPut(key, t);
       return t;
     } catch (e) { return null; }
@@ -10779,13 +10986,41 @@ function cleanImgText(s) {
 }
 
 // 删除若干张（或全部）内置图片：删文件 → 清正文引用 → 改写卡里的清单 → 落盘
+// 本地图片文件名是按「原图地址」算的摘要：两张卡引用了同一个地址就会落到同一个文件。
+// 删图时如果直接删文件，另一张卡那边就会图裂。这里先把「别的卡也在用」的文件名收集起来。
+function libStemOf(u) {
+  var s = String(u || '').trim().split('?')[0].split('#')[0];
+  var m = s.match(/(ch_[A-Za-z0-9_-]+)(?:\.[A-Za-z0-9]+)?$/);
+  return m ? m[1] : '';
+}
+
+function sharedLibStems(exceptAvatar) {
+  var used = Object.create(null);
+  var arr = [];
+  try { arr = charsFromCtx() || []; } catch (e) { arr = []; }
+  var skip = String(exceptAvatar || '');
+  arr.forEach(function (c) {
+    if (!c || (skip && String(c.avatar || '') === skip)) return;
+    var list = [];
+    try { list = cardImageList(c, null) || []; } catch (e2) { list = []; }
+    list.forEach(function (im) {
+      if (!im) return;
+      [im.url, im.src, im.local].forEach(function (u) {
+        var st = libStemOf(u);
+        if (st) used[st] = 1;
+      });
+    });
+  });
+  return used;
+}
+
 async function removeCardImages(rec, ch, d, imgs, idxs) {
   idxs = (idxs || []).map(Number).filter(function (i) { return i >= 0 && i < imgs.length; });
   if (!idxs.length) { flash('先点选要删的图片', 2400, 'warn'); return; }
   var all = idxs.length >= imgs.length;
   var ok = await askConfirm({
     title: all ? ('清空这张卡的全部图片（' + imgs.length + ' 张）？') : ('删除选中的 ' + idxs.length + ' 张图片？'),
-    detailHtml: '图片会从卡里移除，本地文件也会删掉；正文 / 开场白 / 世界书里引用它们的地方一起清掉。',
+    detailHtml: '图片会从卡里移除，本地文件也会删掉（还被别的卡引用的会保留）；正文 / 开场白 / 世界书里引用它们的地方一起清掉。',
     okText: all ? '全部删除' : '删除',
     cancelText: '算了',
     danger: true
@@ -10794,9 +11029,16 @@ async function removeCardImages(rec, ch, d, imgs, idxs) {
   var delIdx = {}, delList = [], keep = [];
   idxs.forEach(function (i) { delIdx[i] = 1; delList.push(imgs[i]); });
   imgs.forEach(function (im, i) { if (!delIdx[i]) keep.push(im); });
-  var delN = 0;
+  var delN = 0, sharedN = 0;
+  var shared = sharedLibStems(rec && rec.avatar);
   for (var i = 0; i < delList.length; i++) {
-    if (await deleteLibImage(delList[i].url)) delN++;
+    var delStem = libStemOf(delList[i].url) || libStemOf(delList[i].local) || libStemOf(delList[i].src);
+    if (delStem && shared[delStem]) {
+      // 这张图别的卡也在用：只从当前卡里摘掉，本地文件留着，不然那张卡会图裂
+      sharedN++;
+    } else if (await deleteLibImage(delList[i].url)) {
+      delN++;
+    }
     // 缩略图跟着一起清（内存 + IndexedDB），否则缓存只增不减
     if (delList[i].url) dropThumb(delList[i].url);
     if (delList[i].src && delList[i].src !== delList[i].url) dropThumb(delList[i].src);
@@ -10840,8 +11082,11 @@ async function removeCardImages(rec, ch, d, imgs, idxs) {
   }
   var mask = document.querySelector('.ch-mask');
   if (mask) mask.remove();
-  flash('已删除 ' + delList.length + ' 张图片' + (delN ? ('（本地文件 ' + delN + ' 个）') : ''), 4200, 'success');
+  flash('已删除 ' + delList.length + ' 张图片' + (delN ? ('（本地文件 ' + delN + ' 个）') : '')
+    + (sharedN ? ('，其中 ' + sharedN + ' 张还被别的卡用着，只从这张卡移除、文件保留') : ''), 4600, 'success');
   try { renderLib(); } catch (e2) { /* ignore */ }
+  // 记录页上这张卡的「图 N」角标也要立刻跟着变（以前只刷图库，记录页要切页才更新）
+  try { renderRecs(); } catch (eR) { /* ignore */ }
   try { refreshMini(true); } catch (e3) { /* ignore */ }
 }
 
@@ -11213,6 +11458,9 @@ async function writeCardKeepAnimation(rec, card, ch) {
   var buf = await res.arrayBuffer();
   var blob = bufToBlob(buf, 'image/png');
   blob.__apng = blob;
+  // 这条路是「先删后写」：删完到写回之间如果进程被杀 / 掉电，卡就真没了。
+  // 动手之前先往回收站存一份快照，最坏情况还能从记录页恢复。
+  try { await snapshotForDelete(rec); } catch (eSnap) { warn('写回前存快照失败（继续写）', eSnap); }
   try { await deleteCharacter(avName, true); } catch (e) { warn('写回前删旧卡失败，继续尝试覆盖', e); }
   invalidateLibrary();
   unregisterCharCache(avName, card);
@@ -11544,6 +11792,7 @@ async function applyAllUpdates() {
 async function doScan() {
   if (UI.busy) return;
   UI.busy = true;
+  UI.busyAt = Date.now();
   var stat = $('ch-rec-status');
   if (stat) stat.textContent = '正在刷新角色列表…';
   try {
@@ -11566,12 +11815,14 @@ async function doScan() {
     chLog('error', 'scan', '扫描角色库失败', { error: errMsg(e) });
   } finally {
     UI.busy = false;
+    UI.busyAt = 0;
   }
 }
 
 async function doRebindAll() {
   if (UI.busy) return;
   UI.busy = true;
+  UI.busyAt = Date.now();
   var stat = $('ch-rec-status');
   if (stat) stat.textContent = '正在匹配角色库…';
   try {
@@ -11607,6 +11858,7 @@ async function doRebindAll() {
     flash('修复绑定失败：' + errMsg(e), 4000, 'error');
   } finally {
     UI.busy = false;
+    UI.busyAt = 0;
   }
 }
 
@@ -11652,6 +11904,7 @@ async function doCheckUpdates() {
 async function applyOneUpdate(rec) {
   if (UI.busy) return;
   UI.busy = true;
+  UI.busyAt = Date.now();
   flash('正在更新《' + rec.name + '》…', 6000);
   try {
     var found = await checkUpdateFor(rec);
@@ -11671,6 +11924,7 @@ async function applyOneUpdate(rec) {
     flash('更新失败：' + errMsg(e), 4000);
   } finally {
     UI.busy = false;
+    UI.busyAt = 0;
   }
 }
 
@@ -12160,6 +12414,11 @@ try {
     recFromMapped: recFromMapped,
     getCfg: function () { return cfg; },
     setCfg: function (patch) { Object.keys(patch || {}).forEach(function (k) { cfg[k] = patch[k]; }); return cfg; },
+    // 执行壳 / 目录安全
+    withAbort: withAbort,
+    newToken: newToken,
+    abortToken: abortToken,
+    imgLibDir: imgLibDir,
     mapMissai: mapMissai,
     mapSoulai: mapSoulai,
     mapChub: mapChub,
@@ -12206,9 +12465,24 @@ try {
     stV2Shape: stV2Shape,
     chubSite: chub,
     missaiSite: missai,
+    soulaiSite: soulai,
     UI: UI,
     pruneStaleSelection: pruneStaleSelection,
     loadPage: loadPage,
+    // 随机分类（1.9.7）：伪分类常量 + 刷新逻辑，方便无头测试
+    RANDOM_KIND: RANDOM_KIND,
+    isRandomKind: isRandomKind,
+    fillKinds: fillKinds,
+    resetBrowse: resetBrowse,
+    renderBrowsePagers: renderBrowsePagers,
+    renderRandomBar: renderRandomBar,
+    loadRandomBatch: loadRandomBatch,
+    randomMaxPage: randomMaxPage,
+    randomFetchSize: randomFetchSize,
+    saveBrowseCache: saveBrowseCache,
+    // 本地文件共用保护（删图 / 清回收站时用）
+    libStemOf: libStemOf,
+    sharedLibStems: sharedLibStems,
     popCards: popCards,
     togglePop: togglePop,
     renderPop: renderPop,

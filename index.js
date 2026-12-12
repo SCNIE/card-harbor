@@ -18,7 +18,7 @@
 
 // ------------------------------- 常量 -------------------------------------
 var MODULE_ID = 'card-harbor';
-var VERSION = '1.9.4';
+var VERSION = '1.9.5';
 // 映射版本按来源分开：扩展升级不再把所有来源的旧卡都重导一遍。
 // 蜜丝这次改了正文图片的处理（抽出地址、留 Markdown、写进 gallery），
 // 所以 1.6.3 只让蜜丝来源的卡按新规则重写一遍。
@@ -4756,8 +4756,9 @@ async function bindAvatarFor(card, hint) {
 }
 
 // 同一张站点卡重复导入时，别把用户的收藏/备注/添加时间冲掉
-function putRecMerged(rec) {
+function putRecMerged(rec, opts) {
   if (!rec || !rec.site || !rec.id) return null;
+  var o = opts || {};
   var old = getRec(rec.site, rec.id);
   if (old) {
     rec.fav = old.fav;
@@ -4772,13 +4773,18 @@ function putRecMerged(rec) {
     // 只有明确取到新头像才算换绑，否则沿用旧记录里的绑定
     if (!rec.avatar) rec.avatar = old.avatar || '';
   }
-  // 只有头像、正文里没有任何插图的卡：用户明确说这种不用记录，直接不写台账。
-  // 只在“新建记录”时拦，老记录照常更新，免得把以前导入的卡莫名清掉。
-  if (!old && cfg.recordOnlyWithImages !== false && !(Number(rec.imgCount) || 0)) {
+  // 只有头像、正文里没有任何插图的卡：默认不写台账，免得把整库无图卡灌满记录页。
+  // 但「用户亲手从站点导入的卡」必须无损入账 —— 角色库里明明有、记录页却没有，
+  // 用户会以为导入失败、也没法在图库/记录里管理它。所以导入链路一律带 {force:true}。
+  if (!old && !o.force && cfg.recordOnlyWithImages !== false && !(Number(rec.imgCount) || 0)) {
     log('《' + (rec.name || '') + '》没有正文图，按设置不写记录');
+    chLog('info', 'rec', '按「只记录带图的卡」跳过：《' + String(rec.name || rec.id) + '》', { imgCount: rec.imgCount || 0 });
     return null;
   }
   var done = putRec(rec);
+  chLog('info', 'rec', '写入记录：' + String(rec.site) + ' · 《' + String(rec.name || rec.id) + '》', {
+    site: rec.site, id: rec.id, avatar: rec.avatar || '', imgCount: rec.imgCount || 0, force: !!o.force
+  });
   flushDBNow();   // 导入/更新这种关键写入立刻落盘，别等防抖被系统杀掉进程
   return done;
 }
@@ -4819,6 +4825,17 @@ function scheduleRender() {
   try { if (UI.tab === 'recs') renderRecs(); } catch (e) { /* ignore */ }
 }
 
+// 导入/删除/对账这些「记录库刚变」的场合：节流 1.2 秒重画记录页。
+// 批量导入时每张卡都重画会卡，所以合并成一次；结束后再强制重画一次兜底。
+var RECS_REFRESH_TIMER = null;
+function scheduleRecsRefresh(delay) {
+  if (RECS_REFRESH_TIMER) return;
+  RECS_REFRESH_TIMER = setTimeout(function () {
+    RECS_REFRESH_TIMER = null;
+    try { if (UI.tab === 'recs') renderRecs(); } catch (e) { /* ignore */ }
+  }, delay || 1200);
+}
+
 // 原生列表一变（进列表页 / 删卡 / 改名 / 复制 / 编辑），稍等一下再对账：
 // 酒馆自己这会儿还在改 characters 数组，等它改完再比对。
 var LIB_SYNC_LAST = 0;
@@ -4854,7 +4871,24 @@ function quickReconcile() {
       var av = String((c && c.avatar) || '');
       if (!av || byAv[av]) return;
       var d = cardDataOf(c) || {};
-      // 同 scanLibrary：没图的卡不进台账（开关关掉时才登记）
+      // 本扩展导入过的卡（卡里带 cardharbor 来源标记）：按站点 + id 登记，且不受图片开关限制
+      var mk = (d.extensions && d.extensions.cardharbor) || null;
+      if (mk && mk.site && mk.id) {
+        var ks = recKey(String(mk.site), String(mk.id));
+        if (!db.items[ks]) {
+          var rs = localRecFromChar(c);
+          rs.site = String(mk.site); rs.id = String(mk.id);
+          if (mk.name) rs.name = String(mk.name);
+          if (mk.url) rs.url = String(mk.url);
+          rs.avatar = av;
+          rs.recovered = true;
+          db.items[ks] = rs;
+          added++;
+        }
+        byAv[av] = db.items[ks];
+        return;
+      }
+      // 同 scanLibrary：没图的原生卡不进台账（开关关掉时才登记）
       if (cfg.recordOnlyWithImages !== false && !cardLooksImageful(d)) return;
       var nm = fpNorm(String(d.name || (c && c.name) || ''));
       if (nm && byName[nm]) return; // 已有这条卡的记录（可能只是还没绑定），交给整库对账去绑
@@ -4864,7 +4898,7 @@ function quickReconcile() {
       if (nm) byName[nm] = true;
       added++;
     });
-    if (added) { saveDB(); flushDB(); }
+    if (added) { saveDB(); flushDB(); scheduleRender(); }
   } catch (e) { /* ignore */ }
 }
 function scheduleLibrarySync(delay) {
@@ -5377,7 +5411,7 @@ async function claimJobItem(it) {
   var av = '';
   try { av = await bindAvatarFor(mapped.card, ''); } catch (e2) { return ''; }
   if (!av) return '';
-  try { putRecMerged(recFromMapped(it, mapped, av)); } catch (e3) { return ''; }
+  try { putRecMerged(recFromMapped(it, mapped, av), { force: true }); } catch (e3) { return ''; }
   return av;
 }
 
@@ -6419,7 +6453,7 @@ async function importOne(item, opts) {
   try {
     if (dup.kind === 'same' && (!dup.rec || mapVersionMatches(item.site, dup.rec.mapVer)) && !needLocalize) {
       var avSame = await bindAvatarFor(card, (dup.rec && dup.rec.avatar) || '');
-      putRecMerged(recFromMapped(item, mapped, avSame));
+      putRecMerged(recFromMapped(item, mapped, avSame), { force: true });
       out.ok = true; out.status = 'skip'; out.msg = '内容未变化，已跳过';
       out.avatar = avSame || null;
       chLog('info', 'import', '跳过《' + out.name + '》：内容未变化');
@@ -6435,7 +6469,7 @@ async function importOne(item, opts) {
         var avCopy = await bindAvatarFor(card, await createWithFallback(card, blobU));
         var prev = (dup.rec.prevAvatars || []).slice();
         if (dup.rec.avatar) prev.push(dup.rec.avatar);
-        putRecMerged(recFromMapped(item, mapped, avCopy, { prevAvatars: prev }));
+        putRecMerged(recFromMapped(item, mapped, avCopy, { prevAvatars: prev }), { force: true });
         out.ok = true; out.status = 'created'; out.avatar = avCopy;
         out.msg = '站点有更新，已另存为新卡（旧版保留）';
         return out;
@@ -6443,13 +6477,13 @@ async function importOne(item, opts) {
       var r = await updateExisting(dup.rec, card, blobU);
       if (r.mode === 'recreate') {
         var av0 = await bindAvatarFor(card, await createWithFallback(card, blobU));
-        putRecMerged(recFromMapped(item, mapped, av0));
+        putRecMerged(recFromMapped(item, mapped, av0), { force: true });
         out.ok = true; out.status = 'created'; out.avatar = av0;
         out.msg = '原卡已不在库里，按新卡导入';
         return out;
       }
       var avU = await bindAvatarFor(card, r.avatar || dup.rec.avatar);
-      putRecMerged(recFromMapped(item, mapped, avU));
+      putRecMerged(recFromMapped(item, mapped, avU), { force: true });
       out.ok = true; out.status = 'updated'; out.avatar = avU;
       out.msg = r.mode === 'edit' ? '已原地更新' : '已替换更新（聊天记录保留）';
       return out;
@@ -6457,7 +6491,7 @@ async function importOne(item, opts) {
 
     if (dup.kind === 'content' && opts.mode !== 'force') {
       var avC = await bindAvatarFor(card, (dup.rec && dup.rec.avatar) || '');
-      putRecMerged(recFromMapped(item, mapped, avC));
+      putRecMerged(recFromMapped(item, mapped, avC), { force: true });
       out.ok = true; out.status = 'skip';
       out.msg = '库里已有内容相同的《' + ((dup.rec && dup.rec.name) || '') + '》，已跳过';
       out.avatar = avC || null;
@@ -6467,7 +6501,7 @@ async function importOne(item, opts) {
     if (dup.kind === 'library' && opts.mode !== 'force') {
       var libChar = dup.char;
       var avL = await bindAvatarFor(card, libChar.avatar);
-      putRecMerged(recFromMapped(item, mapped, avL));
+      putRecMerged(recFromMapped(item, mapped, avL), { force: true });
       out.ok = true; out.status = 'skip';
       out.msg = '角色库里已有这张卡，已登记记录';
       out.avatar = avL || null;
@@ -6483,7 +6517,7 @@ async function importOne(item, opts) {
       chLog('error', 'import', '卡建进去了但拿不到头像文件名', out.name);
       throw new Error('卡已经建进去了，但拿不到头像文件名（无法在记录里进入/编辑），这轮先不登记');
     }
-    putRecMerged(recFromMapped(item, mapped, newAvatar));
+    putRecMerged(recFromMapped(item, mapped, newAvatar), { force: true });
     try { await dedupeSameNameCards(card, newAvatar); } catch (eDd) { /* 清理重复卡失败不影响导入结果 */ }
     out.ok = true; out.status = 'created'; out.avatar = newAvatar;
     out.msg = dup.kind === 'suspect' ? '名称/开场白相近但内容不同，作为新卡导入'
@@ -6498,7 +6532,7 @@ async function importOne(item, opts) {
     try { if (mapped) claimed = await bindAvatarFor(card, ''); } catch (eC) { claimed = ''; }
     if (claimed && mapped) {
       try {
-        putRecMerged(recFromMapped(item, mapped, claimed));
+        putRecMerged(recFromMapped(item, mapped, claimed), { force: true });
         out.ok = true; out.status = 'created'; out.avatar = claimed;
         out.msg = '已导入（上一步报错，但卡已在库里，已认领，没有重复建卡）';
         return out;
@@ -6826,7 +6860,7 @@ async function importOneJson(raw, srcName) {
       mapVer: mapVersionOf('file'),
       warnings: []
     };
-    putRecMerged(rec);
+    putRecMerged(rec, { force: true });
     out.ok = true;
     out.status = old ? 'updated' : 'created';
     out.avatar = av;
@@ -6959,17 +6993,27 @@ function cardLooksImageful(d) {
   return any;
 }
 
-async function scanLibrary(onProgress) {
-  var chars = charsFromCtx();
+async function scanLibrary(onProgress, opts) {
+  var o = opts || {};
+  // 手动「扫描角色库」时先让宿主重拉一次列表：ctx.characters 常滞后于服务端，
+  // 拿陈旧列表对账会把刚导入的卡判成「已删除」，越扫越少。
+  if (o.chars && o.chars.length) {
+    // 测试 / 指定列表
+  } else if (o.fresh) {
+    try { chLog('info', 'scan', '扫描前刷新宿主角色列表…'); } catch (e0) { /* ignore */ }
+    try { await refreshCharacterList(); } catch (e1) { /* ignore */ }
+  }
+  var chars = (o.chars && o.chars.length) ? o.chars : charsFromCtx();
   if (!chars.length) chars = await listCharacters(); // 冷启动前端列表还没加载时兜一次
-  if (!chars.length) return { total: 0, added: 0, removed: 0, bound: 0, unbound: 0, merged: 0 };
+  if (!chars.length) return { total: 0, added: 0, removed: 0, bound: 0, unbound: 0, merged: 0, skipped: 0, kept: 0 };
 
   var db = loadDB();
   var items = db.items;
   var nativeByAv = {};
   chars.forEach(function (c) { if (c && c.avatar) nativeByAv[String(c.avatar)] = c; });
 
-  var added = 0, removed = 0, bound = 0, unbound = 0, merged = 0, touched = 0;
+  var added = 0, removed = 0, bound = 0, unbound = 0, merged = 0, touched = 0, skipped = 0, kept = 0;
+  var before = Object.keys(items).length;
 
   // 1) 本地记录：库里没有的删掉；同一张卡已经有站点记录顶着的，本地这条是重复行，合并后删掉
   Object.keys(items).forEach(function (k) {
@@ -7044,6 +7088,15 @@ async function scanLibrary(onProgress) {
       refreshRecSnapshot(r, hit);
       return;
     }
+    // 卡确实不在了？刚导入的卡可能还没进宿主列表（ctx.characters 落后服务端十几秒），
+    // 这时候删记录 = 用户刚导入的卡在记录页凭空消失。10 分钟内更新过的记录只打 lostAt 标记，
+    // 等下一次（列表已刷新）扫描再判定，宁可多留一条也不要误删。
+    if (Date.now() - Number(r.updatedAt || r.at || 0) < 10 * 60 * 1000) {
+      if (!r.lostAt) { r.lostAt = Date.now(); touched++; }
+      kept++;
+      log('扫描：保留刚更新的记录《' + (r.name || r.id) + '》，等宿主列表刷新后再对账');
+      return;
+    }
     delete items[k];
     removed++; touched++;
   });
@@ -7077,9 +7130,31 @@ async function scanLibrary(onProgress) {
     var av2 = String(c2.avatar);
     if (byAvatar[av2]) continue;
     var d2 = cardDataOf(c2);
-    // 「只记录带图的卡」这条设置，整库对账的时候也得守 —— 不然用户关掉它，
-    // 一开记录页又被整库角色补回来，开关等于白设。
-    if (cfg.recordOnlyWithImages !== false && !cardLooksImageful(d2)) continue;
+    // 本扩展导入过的卡：卡里留着 cardharbor 来源标记（site/id）。这种卡必须按「站点记录」
+    // 登记，而且不受「只记录带图的卡」限制 —— 用户亲手导进来的卡，记录里就该有它，
+    // 否则会出现「角色库里有、记录页少一条、图库也找不到归属」的错位。
+    var mk = (d2.extensions && d2.extensions.cardharbor) || null;
+    if (mk && mk.site && mk.id) {
+      var keyS = recKey(String(mk.site), String(mk.id));
+      if (!items[keyS]) {
+        var rs = localRecFromChar(c2);
+        rs.site = String(mk.site);
+        rs.id = String(mk.id);
+        if (mk.name) rs.name = String(mk.name);
+        if (mk.url) rs.url = String(mk.url);
+        rs.avatar = av2;
+        rs.recovered = true;   // 由扫描按卡内标记补回来的记录
+        items[keyS] = rs;
+        byAvatar[av2] = rs;
+        added++; touched++;
+        chLog('info', 'scan', '按卡内来源标记补记录：《' + rs.name + '》 → ' + rs.site + '/' + rs.id);
+      } else {
+        byAvatar[av2] = items[keyS];
+      }
+      continue;
+    }
+    // 「只记录带图的卡」只约束「自动登记不认识的原生卡」，不约束导入过的卡（上面已处理）。
+    if (cfg.recordOnlyWithImages !== false && !cardLooksImageful(d2)) { skipped++; continue; }
     var name2 = d2.name || c2.name || '未命名';
     var hasFull = !!(d2.first_mes || d2.description);
     var fpFull2 = hasFull ? fpFullOf(name2, d2.first_mes || '', d2.description || '') : '';
@@ -7100,7 +7175,9 @@ async function scanLibrary(onProgress) {
 
   if (touched) { saveDB(); flushDB(); }
   else { saveDB(); }
-  return { total: chars.length, added: added, removed: removed, bound: bound, unbound: unbound, merged: merged };
+  var summary = { total: chars.length, added: added, removed: removed, bound: bound, unbound: unbound, merged: merged, skipped: skipped, kept: kept };
+  chLog('info', 'scan', '扫描角色库完成：角色 ' + chars.length + ' 张 · 记录 ' + before + '→' + Object.keys(items).length + ' 条', summary);
+  return summary;
 }
 
 async function checkUpdateFor(rec) {
@@ -7843,7 +7920,7 @@ var BROWSE_HTML = [
   '      <div class="ch-field"><label>头像最大边长（px）</label><input id="ch-c-avatarMax" type="number" min="256" max="2048" step="64" /></div>',
   '      <div class="ch-field"><label>单卡导入超时（秒，图多的卡可以调大）</label><input id="ch-c-importTimeout" type="number" min="120" max="3600" step="60" /></div>',
   '      <div class="ch-field ch-field-inline"><label>导入时把正文插图存到本地图片库</label><input type="checkbox" id="ch-c-localizeImages" /></div>',
-  '      <div class="ch-field ch-field-inline"><label>只记录带图的卡（仅头像的卡不写记录）</label><input type="checkbox" id="ch-c-recordOnlyWithImages" /></div>',
+  '      <div class="ch-field ch-field-inline"><label>只记录带图的卡（关掉才能自动登记整库无图卡；导入过的卡始终记录）</label><input type="checkbox" id="ch-c-recordOnlyWithImages" /></div>',
   '      <div class="ch-field ch-field-inline"><label>图库 / 小窗用静帧缩略（动图只显示第一帧，点开才是原图）</label><input type="checkbox" id="ch-c-staticThumbs" /></div>',
   '      <div class="ch-field ch-field-inline"><label>点内置魔法棒直接打开仓库（关掉则只挂在原生扩展菜单里）</label><input type="checkbox" id="ch-c-wandDirect" /></div>',
   '      <div class="ch-field ch-field-inline"><label>没有内置魔法棒时，显示自带的左下角小按钮</label><input type="checkbox" id="ch-c-showWand" /></div>',
@@ -9650,6 +9727,9 @@ async function runImportQueue() {
     updateSelInfo();
     refreshJobBar();
     flushDB();
+    // 队列结束（无论成功/停止/异常）都强制重画一次记录页：以前只会补头像成功时才重绘，
+    // 结果「记录」页停在导入前的老内容，用户必须切页/重启才看得到新卡。
+    try { if (UI.tab === 'recs') await renderRecs(true); } catch (eR) { /* ignore */ }
   }
   if (jobRemain()) {
     setStatus('已停止：还有 ' + jobRemain() + ' 张没导完，可以从底部「继续」接着导', 'warn');
@@ -9702,6 +9782,7 @@ async function importBatch(items) {
         : { kind: 'err', text: '失败：' + clip(r.msg, 20) };
       if (r.ok) UI.selected[key] = false;
       if (r.ok) { dropJobItem(it.site, it.id); if (IMP.queued) delete IMP.queued[key]; }
+      if (r.ok) scheduleRecsRefresh();   // 导一张就让「记录」页跟着变，不用等整批结束
       refreshRowBadge(key);
       updateSelInfo();
       doneCount++;
@@ -11464,22 +11545,25 @@ async function doScan() {
   if (UI.busy) return;
   UI.busy = true;
   var stat = $('ch-rec-status');
-  if (stat) stat.textContent = '正在读取角色库…';
+  if (stat) stat.textContent = '正在刷新角色列表…';
   try {
     var r = await scanLibrary(function (i, n) {
       if (stat) stat.textContent = '同步中 ' + i + '/' + n;
-    });
-    var parts = ['角色 ' + r.total + ' 张', '新增 ' + r.added];
+    }, { fresh: true });
+    var parts = ['角色 ' + r.total + ' 张', '记录 → ' + recCount() + ' 条', '新增 ' + r.added];
     if (r.removed) parts.push('移除已删卡 ' + r.removed);
     if (r.merged) parts.push('合并重复行 ' + r.merged);
     if (r.bound) parts.push('补绑 ' + r.bound);
     if (r.unbound) parts.push('解绑 ' + r.unbound);
+    if (r.kept) parts.push('暂留待确认 ' + r.kept);
+    if (r.skipped) parts.push('无图卡按设置未登记 ' + r.skipped);
     var msg = '同步完成：' + parts.join('，');
     renderRecs(true);
     if (stat) stat.textContent = msg;
-    flash(msg, 4200, 'success');
+    flash(msg, 5200, r.skipped ? 'warn' : 'success');
   } catch (e) {
     if (stat) stat.textContent = '扫描失败：' + errMsg(e);
+    chLog('error', 'scan', '扫描角色库失败', { error: errMsg(e) });
   } finally {
     UI.busy = false;
   }
@@ -12057,6 +12141,25 @@ try {
     version: VERSION,
     mapVersion: MAP_VERSION,
     ensureCfg: ensureSettings,
+    // 记录库 / 对账（无头测试与体检用）
+    putRec: putRec,
+    putRecMerged: putRecMerged,
+    delRec: delRec,
+    loadDB: loadDB,
+    emptyDB: emptyDB,
+    flushDBNow: flushDBNow,
+    recKey: recKey,
+    recCount: recCount,
+    scanLibrary: scanLibrary,
+    quickReconcile: quickReconcile,
+    renderRecs: renderRecs,
+    charsFromCtx: charsFromCtx,
+    matchRecChar: matchRecChar,
+    cardLooksImageful: cardLooksImageful,
+    localRecFromChar: localRecFromChar,
+    recFromMapped: recFromMapped,
+    getCfg: function () { return cfg; },
+    setCfg: function (patch) { Object.keys(patch || {}).forEach(function (k) { cfg[k] = patch[k]; }); return cfg; },
     mapMissai: mapMissai,
     mapSoulai: mapSoulai,
     mapChub: mapChub,
